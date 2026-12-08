@@ -826,8 +826,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
   if action notin ["tag", "search", "list"]:
     createDir(depsDir())
     if KeepFeatures in context().flags:
-      for feature in parseNimCfgFeatures(CfgPath project()):
-        context().features.incl feature
+      context().keptFeatures = parseNimCfgFeatures(CfgPath project()).toHashSet
 
 proc atlasRun*(params: seq[string]) =
   var action = ""

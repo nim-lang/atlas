@@ -312,7 +312,9 @@ Features in Nimble files enable optional requirements for things different scena
 Pass `--feature=foobar` to enable a feature in the root package or
 `--feature=dependency.foobar` to enable one in a dependency. Feature requests
 apply to the current command. Pass `--keepFeatures` or `-k` to reuse feature
-defines from the current `nim.cfg`.
+defines from the current `nim.cfg`. Atlas drops saved defines for packages absent
+from the resolved dependency graph when it regenerates its section of `nim.cfg`.
+An explicit feature request for an absent package still reports an error.
 
 Pass `--allFeatures` to enable every feature declared by the root package.
 Dependency features can still be requested with a qualified `--feature` flag

@@ -581,6 +581,61 @@ suite "test global features":
         check dirExists("deps" / "proj_feature_dep")
         check "deps/proj_feature_dep" in readFile("nim.cfg")
 
+  test "atlasRun install drops saved features for a removed dependency":
+    setAtlasVerbosity(Error)
+    let workspace = createTempDir("atlas-keep-features-", "")
+    defer: removeDir(workspace)
+    let component = workspace / "repos" / "sample-component"
+    createDir(component)
+    withDir component:
+      writeFile("sample_component.nimble", dedent"""
+        name = "sample_component"
+        version = "1.0.0"
+        feature "extras":
+          discard
+        """)
+      exec "git init -q"
+      exec "git add sample_component.nimble"
+      exec "git commit -qm initial"
+      exec "git tag v1.0.0"
+
+    withDir workspace:
+      createDir("deps" / ".cache")
+      writeFile("deps" / ".cache" / "packages.json", "[]\n")
+      let rootFeatures = dedent"""
+        feature "preview":
+          discard
+        feature "async_io":
+          discard
+        """
+      writeFile("root.nimble", "requires \"file://./repos/sample-component >= 1.0.0 [extras]\"\n" &
+        rootFeatures)
+      writeFile("nim.cfg", "--define:localSetting\n")
+
+      setContext(AtlasContext())
+      atlasRun(@["install", "--features:preview,async_io", "--noexec"])
+      require atlasErrors() == 0
+      let initialCfg = readFile("nim.cfg")
+      check "features.sample_component.extras" in initialCfg
+      check "feature.sample_component.extras" in initialCfg
+
+      writeFile("root.nimble", rootFeatures)
+      setContext(AtlasContext())
+      atlasRun(@["install", "-k", "--feature:sample_component.extras", "--noexec"])
+      check atlasErrors() == 1
+      check readFile("nim.cfg") == initialCfg
+
+      resetAtlasReporter()
+      setContext(AtlasContext())
+      atlasRun(@["install", "-k", "--noexec"])
+      require atlasErrors() == 0
+      let updatedCfg = readFile("nim.cfg")
+      check "features.sample_component.extras" notin updatedCfg
+      check "feature.sample_component.extras" notin updatedCfg
+      check "--define:localSetting" in updatedCfg
+      check "features.root.preview" in updatedCfg
+      check "features.root.async_io" in updatedCfg
+
   test "broken feature does not block other selected features":
       setAtlasVerbosity(Error)
       withDir "tests/ws_features_global":

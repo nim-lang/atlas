@@ -88,6 +88,7 @@ type
     nimEnvs*: Table[string, NimEnvConfig]
     parallelCloneWorkers*: int = DefaultParallelCloneWorkers
     features*: HashSet[string]
+    keptFeatures*: HashSet[string]
 
 var
   atlasContext {.threadvar.}: AtlasContext
@@ -166,9 +167,11 @@ proc hasRequestedFeature*(pkgShortName, pkgProjectName, pkgDeclaredName,
   if isRoot and atlasContext.features.containsFeature(feature):
     return true
   for candidate in [pkgShortName, pkgProjectName, pkgDeclaredName, pkgName]:
-    if candidate.len > 0 and atlasContext.features.containsFeature(
-        FeatureDefinePrefix & candidate & "." & feature):
-      return true
+    if candidate.len > 0:
+      let qualified = FeatureDefinePrefix & candidate & "." & feature
+      if atlasContext.features.containsFeature(qualified) or
+          atlasContext.keptFeatures.containsFeature(qualified):
+        return true
 
 proc hasRequestedFeature*(pkgShortName, pkgProjectName, pkgDeclaredName,
                           feature: string; isRoot: bool): bool =
