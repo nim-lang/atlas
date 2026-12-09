@@ -820,10 +820,10 @@ proc checkDuplicateModules(graph: var DepGraph) =
     let dupeList = dupePkgs.toSeq()
     let preferredPkg = chooseDuplicatePackage(graph, name, dupeList)
     if not preferredPkg.isNil:
-      notice "atlas:resolved", "selecting duplicate package:", name, "with:", preferredPkg.url.projectName
+      notice "atlas:resolved", "selected", preferredPkg.url.fullName(), "for duplicate package", name
       for pkg in dupeList:
         if pkg != preferredPkg:
-          notice "atlas:resolved", "deactivating duplicate package:", pkg.url.projectName
+          debug "atlas:resolved", "deactivating duplicate package:", pkg.url.fullName()
           pkg.active = false
       continue
 
@@ -839,10 +839,10 @@ proc checkDuplicateModules(graph: var DepGraph) =
       notice "atlas:resolved", "overriding package:", name, "with:", $pkgUrl
       for pkg in dupePkgs:
         if pkg.url != pkgUrl:
-          notice "atlas:resolved", "deactivating duplicate package:", pkg.url.projectName
+          debug "atlas:resolved", "deactivating duplicate package:", pkg.url.fullName()
           pkg.active = false
         else:
-          notice "atlas:resolved", "activating duplicate package:", pkg.url.projectName
+          debug "atlas:resolved", "activating duplicate package:", pkg.url.fullName()
   
   if unhandledDuplicates.len > 0:
     error "Invalid solution requiring duplicate module names found: " & unhandledDuplicates.join(", ")

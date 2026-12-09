@@ -113,6 +113,8 @@ When requirements conflict:
   an error summary, repeating up to five recent errors so the failure stays visible.
 - Every command ends with a clear success or failure footer. The footer remains
   visible at error-only verbosity.
+- Atlas prints identical notices and warnings once per command. Parallel
+  updates summarize completed fetches and report individual failures.
 
 
 ## No magic
@@ -269,6 +271,14 @@ This will link the other project and make its dependencies available to your cur
 The linked project will be added to this project's Nimble file if it's not already present.
 
 Note, that the other project's `nameOverrides` and `urlOverrides` *aren't* imported. You may need to import the name-overrides to properly use the deps. This is due to the triplet-naming above.
+
+Use `--only` to link just the given project. Atlas resolves its Nimble
+requirements using the current workspace's checkouts and configuration.
+The linked project can be linked before its first `atlas install`.
+
+```
+  atlas link --only ../other-project
+```
 
 ### Unlink <package>
 

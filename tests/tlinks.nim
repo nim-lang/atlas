@@ -1,6 +1,6 @@
 # Small program that runs the test cases
 
-import std / [strutils, os, uri, jsonutils, json, tables, sequtils, unittest]
+import std / [strutils, os, uri, jsonutils, json, tables, sequtils, tempfiles, unittest]
 import std/terminal
 
 import basic/[sattypes, context, reporters, pkgurls, compiledpatterns, versions]
@@ -266,3 +266,52 @@ suite "test link integration":
         checkHead graph.pkgs[nc.createUrl("proj_b")]
         checkHead graph.pkgs[nc.createUrl("proj_c")]
         checkHead graph.pkgs[nc.createUrl("proj_d")]
+
+  test "link --only resolves the linked project's requirements locally":
+    let linked = paths.getCurrentDir() / Path"tests/ws_link_semver"
+    let workspace = createTempDir("atlas-link-only-", "")
+    defer: removeDir(workspace)
+    withDir workspace:
+      createDir("deps/.cache")
+      writeFile("deps/.cache/packages.json", "[]\n")
+      writeFile("atlas.config", """
+{
+  "deps": "deps",
+  "nameOverrides": {"proj$+": "https://example.com/buildGraph/proj$#"}
+}
+""")
+      writeFile("consumer.nimble", "version = \"1.0.0\"\n")
+
+      setContext(AtlasContext())
+      resetAtlasReporter()
+      atlasRun(@["link", "--only", "--noexec", "--proxy=http://localhost:4242/",
+                 "--dumbProxy", $linked])
+
+      check atlasErrors() == 0
+      check toSeq(walkFiles("deps/*.nimble-link")) == @["deps" / "ws_link_semver.nimble-link"]
+      check dirExists("deps/proj_a/.git")
+      check dirExists("deps/proj_b/.git")
+      let config = readFile("nim.cfg")
+      check "ws_link_semver" in config
+      check "deps/proj_a" in config.replace('\\', '/')
+
+  test "link --only accepts a project without an activation cache":
+    let workspace = createTempDir("atlas-link-only-uncached-", "")
+    defer: removeDir(workspace)
+    let linked = workspace / "linked"
+    let consumer = workspace / "consumer"
+    createDir(linked / "src")
+    writeFile(linked / "linked.nimble", "version = \"1.0.0\"\nsrcDir = \"src\"\n")
+    createDir(consumer / "deps/.cache")
+    writeFile(consumer / "deps/.cache/packages.json", "[]\n")
+    writeFile(consumer / "consumer.nimble", "version = \"1.0.0\"\n")
+
+    withDir consumer:
+      setContext(AtlasContext())
+      resetAtlasReporter()
+      atlasRun(@["link", "--only", "--noexec", linked])
+
+      check atlasErrors() == 0
+      let linkLines = readFile("deps/linked.nimble-link").splitLines()
+      check linkLines == @[linked / "linked.nimble", linked / "src"]
+      check "linked/src" in readFile("nim.cfg").replace('\\', '/')

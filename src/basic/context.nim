@@ -68,7 +68,7 @@ type
     KeepFeatures
     AllFeatures
     TreeView
-    UnlinkOnly
+    LinkOnly
     IncludeTagsAndNimbleCommits # include nimble commits and tags in the solver
     NimbleCommitsMax # takes the newest commit for each version
 
