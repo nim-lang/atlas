@@ -27,6 +27,7 @@ type
     label*: string
     command*: string
     args*: seq[string]
+    followUpArgs*: seq[seq[string]]
     workingDir*: string
 
   GitProgressResult* = object
@@ -395,6 +396,29 @@ proc readGitProgressOutput(
           progress: snapshot
         )
 
+proc runGitProgressCommand(args: GitProgressWorkerArgs; indexedJob: IndexedGitProgressJob;
+                           commandArgs: seq[string]): GitProgressResult =
+  let job = indexedJob.job
+  var process: Process
+  try:
+    acquire(args.startLock[])
+    try:
+      process = startProcess(job.command, workingDir = job.workingDir, args = commandArgs,
+                             options = {poUsePath, poStdErrToStdOut})
+    finally:
+      release(args.startLock[])
+
+    let readResult = readGitProgressOutput(process, indexedJob.index, job.label, args.events)
+    result = GitProgressResult(output: readResult.output, exitCode: waitForExit(process),
+                               progress: readResult.progress)
+  finally:
+    if process != nil:
+      acquire(args.startLock[])
+      try:
+        close(process)
+      finally:
+        release(args.startLock[])
+
 proc gitProgressWorker(args: GitProgressWorkerArgs) {.thread.} =
   for indexedJob in args.jobs:
     let job = indexedJob.job
@@ -404,28 +428,23 @@ proc gitProgressWorker(args: GitProgressWorkerArgs) {.thread.} =
       label: job.label
     )
 
-    var process: Process
     try:
-      acquire(args.startLock[])
-      try:
-        process = startProcess(
-          job.command,
-          workingDir = job.workingDir,
-          args = job.args,
-          options = {poUsePath, poStdErrToStdOut}
-        )
-      finally:
-        release(args.startLock[])
+      var jobResult = runGitProgressCommand(args, indexedJob, job.args)
+      for commandArgs in job.followUpArgs:
+        if jobResult.exitCode != 0:
+          break
+        let next = runGitProgressCommand(args, indexedJob, commandArgs)
+        jobResult.output.add next.output
+        jobResult.exitCode = next.exitCode
+        jobResult.progress = next.progress
 
-      let readResult = readGitProgressOutput(process, indexedJob.index, job.label, args.events)
-      let exitCode = waitForExit(process)
       args.events.pushEvent GitProgressEvent(
         kind: gpFinished,
         jobIndex: indexedJob.index,
         label: job.label,
-        output: readResult.output,
-        exitCode: exitCode,
-        progress: readResult.progress
+        output: jobResult.output,
+        exitCode: jobResult.exitCode,
+        progress: jobResult.progress
       )
     except CatchableError as exc:
       args.events.pushEvent GitProgressEvent(
@@ -436,13 +455,6 @@ proc gitProgressWorker(args: GitProgressWorkerArgs) {.thread.} =
         exitCode: 1,
         progress: GitProgressSnapshot(phase: "failed", percent: -1)
       )
-    finally:
-      if process != nil:
-        acquire(args.startLock[])
-        try:
-          close(process)
-        finally:
-          release(args.startLock[])
 
 proc runGitProgressJobs*(
     jobs: openArray[GitProgressJob];

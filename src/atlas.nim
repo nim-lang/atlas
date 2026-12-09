@@ -350,16 +350,16 @@ type
   PendingUpdateJob = object
     repoName: string
     repoPath: Path
+    remoteName: string
 
-proc updateProgressJob(repoName: string; repoPath: Path): GitProgressJob =
-  var args = @["fetch", "--all", "--tags", "--progress"]
-  if ShallowClones in context().flags:
-    args.insert("--depth=1", 1)
+proc updateProgressJob(job: PendingUpdateJob): GitProgressJob =
+  let commands = gitops.repoUpdateCommands(job.repoPath, job.remoteName)
   GitProgressJob(
-    label: repoName,
+    label: job.repoName,
     command: "git",
-    args: args,
-    workingDir: $repoPath
+    args: commands[0],
+    followUpArgs: commands[1..^1],
+    workingDir: $job.repoPath
   )
 
 proc afterGraphActions(g: DepGraph; errorsBefore: int) =
@@ -662,13 +662,14 @@ proc update(filter: string) =
       info repoName, "filter not matched; skipping..."
       continue
 
-    updateJobs.add PendingUpdateJob(repoName: repoName, repoPath: repoPath)
+    let remoteName = gitops.remoteNameFromGitUrl(gitops.getCanonicalUrl(repoPath))
+    updateJobs.add PendingUpdateJob(repoName: repoName, repoPath: repoPath, remoteName: remoteName)
 
   if ParallelClones in context().flags:
     if updateJobs.len > 0:
       notice "atlas:update", "updating packages in parallel:", $updateJobs.len
     let updateResults = runGitProgressJobs(
-      updateJobs.mapIt(updateProgressJob(it.repoName, it.repoPath)),
+      updateJobs.mapIt(updateProgressJob(it)),
       title = "atlas:update",
       workerCount = context().parallelCloneWorkers
     )

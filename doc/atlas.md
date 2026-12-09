@@ -305,7 +305,10 @@ dependencies linked:
 It also creates or patches a `nim.cfg` file with the required `--path` entries.
 
 `atlas update [filter]` updates dependency remote refs in `deps/`, optionally filtered by package name or URL.
-
+Atlas mirrors each dependency's origin tags in `refs/atlas/tags/<remote>/`.
+It refreshes moved tags, prunes deleted tags from the mirror, and uses the
+mirror for release discovery after the first successful refresh. Local
+branches and ordinary Git tags are preserved.
 
 If a `<package name>` is given instead the name is first translated into an URL
 via `packages.json` or via a github search.

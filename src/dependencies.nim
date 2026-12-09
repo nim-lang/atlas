@@ -283,9 +283,6 @@ proc loadDependency*(
           discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
       if UpdateRepos in context().flags:
         gitops.updateRepo(pkg.ondisk)
-        if not pkg.isLocalOnly:
-          var repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
-          discard gitops.fetchRemoteTags(repo)
         
     else:
       pkg.state = Error
@@ -402,9 +399,6 @@ proc processPendingPackages(
                 discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
             if UpdateRepos in context().flags:
               gitops.updateRepo(pkg.ondisk)
-              if not pkg.isLocalOnly:
-                var repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
-                discard gitops.fetchRemoteTags(repo)
             trace pkg.projectName, "expanded pkg:", pkg.repr
             processing = true
           else:

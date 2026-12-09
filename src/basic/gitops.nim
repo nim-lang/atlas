@@ -12,6 +12,7 @@ import reporters, osutils, versions, context
 type
   Command* = enum
     GitClone = "git clone",
+    GitConfig = "git -C $DIR config",
     GitRemoteUrl = "git -C $DIR config --get",
     GitRemotesShow = "git -C $DIR remote",
     GitRemoteAdd = "git -C $DIR remote add",
@@ -26,6 +27,7 @@ type
     GitLastTaggedRef = "git -C $DIR rev-list --tags --max-count=1",
     GitDescribe = "git -C $DIR describe",
     GitRevParse = "git -C $DIR rev-parse",
+    GitSymbolicRef = "git -C $DIR symbolic-ref",
     GitCheckout = "git -C $DIR checkout",
     GitSubModUpdate = "git -C $DIR submodule update --init",
     GitPush = "git -C $DIR push",
@@ -52,11 +54,14 @@ type
     remoteRef*: string
     originTip*: VersionTag
 
+  RemoteUpdate = object
+    name: string
+    aliasOf: string
+
 proc fetchRemoteTags*(path: Path; origin = "origin"; errorReportLevel: MsgKind = Warning): bool
 proc fetchRemoteTagsByName(path: Path; remote: string; errorReportLevel: MsgKind = Warning): bool
 proc resolveRemoteName*(path: Path; origin = "origin"; errorReportLevel: MsgKind = Warning): string
 proc maybeUrlProxy*(url: Uri): Uri
-proc syncRemoteRefs(path: Path; srcRemote, dstRemote: string; errorReportLevel: MsgKind = Warning): bool
 proc readGitRef(path: Path; refName: string): string
 proc currentGitCommit*(path: Path, errorReportLevel: MsgKind = Info): CommitHash
 proc exec*(gitCmd: Command;
@@ -367,37 +372,83 @@ proc ensureRemoteForUrl*(path: Path; url: Uri; errorReportLevel: MsgKind = Warni
       url
   discard ensureRemoteUrl(path, result, $fetchUrl, errorReportLevel)
 
+proc atlasTagRefs(remote: string): string =
+  "refs/atlas/tags/" & remote
+
+proc tagMirrorKey(remote: string): string =
+  "remote." & remote & ".atlasTagMirror"
+
+proc tagMirrorConfigArgs(remote: string): seq[string] =
+  @["--local", tagMirrorKey(remote), "true"]
+
+proc branchFetchArgs(remote: string; progress = false): seq[string] =
+  result = @["--no-prune", "--no-tags", "--no-prune-tags", "--refmap="]
+  if progress:
+    result.add "--progress"
+  if ShallowClones in context().flags:
+    result.add "--depth=1"
+  result.add [remote, "+refs/heads/*:refs/remotes/" & remote & "/*"]
+
+proc tagFetchArgs(remote: string; progress = false): seq[string] =
+  result = @["--atomic", "--prune", "--no-tags", "--no-prune-tags", "--refmap="]
+  if progress:
+    result.add "--progress"
+  if ShallowClones in context().flags:
+    result.add "--depth=1"
+  result.add [remote, "+refs/tags/*:" & atlasTagRefs(remote) & "/*"]
+
+proc tagSyncArgs(srcRemote, dstRemote: string): seq[string] =
+  let refspec = "+" & atlasTagRefs(srcRemote) & "/*:" & atlasTagRefs(dstRemote) & "/*"
+  @["--atomic", "--prune", "--no-tags", "--no-prune-tags", "--refmap=", ".", refspec]
+
+proc branchSyncArgs(srcRemote, dstRemote: string): seq[string] =
+  let source = "refs/remotes/" & srcRemote
+  let refspec = "+" & source & "/*:refs/remotes/" & dstRemote & "/*"
+  @["--no-prune", "--no-tags", "--no-prune-tags", "--refmap=", ".", refspec, "^" & source & "/HEAD"]
+
+proc remoteUpdates(path: Path; canonicalRemote, origin: string): seq[RemoteUpdate] =
+  var remotes = listRemotes(path)
+  let index = remotes.find(canonicalRemote)
+  if canonicalRemote.len > 0 and index != 0:
+    if index > 0:
+      remotes.delete(index)
+    remotes.insert(canonicalRemote, 0)
+
+  var remoteByUrl: Table[string, string]
+  for name in remotes:
+    let url = getRemoteUrlFor(path, name)
+    let aliasOf =
+      if name == origin and canonicalRemote.len > 0 and name != canonicalRemote: canonicalRemote
+      elif url.len > 0: remoteByUrl.getOrDefault(url)
+      else: ""
+    result.add RemoteUpdate(name: name, aliasOf: aliasOf)
+    if url.len > 0 and aliasOf.len == 0:
+      remoteByUrl[url] = name
+
+proc repoUpdateCommands*(path: Path; remote: string): seq[seq[string]] =
+  ## Git commands that run in order for one repository during a parallel update.
+  for update in remoteUpdates(path, remote, "origin"):
+    let (tagArgs, branchArgs) =
+      if update.aliasOf.len > 0:
+        (tagSyncArgs(update.aliasOf, update.name), branchSyncArgs(update.aliasOf, update.name))
+      else:
+        (tagFetchArgs(update.name, progress = true), branchFetchArgs(update.name, progress = true))
+    result.add @["fetch"] & tagArgs
+    result.add @["config"] & tagMirrorConfigArgs(update.name)
+    result.add @["fetch"] & branchArgs
+
 proc fetchRemoteHeadsByName(path: Path; remote: string; errorReportLevel: MsgKind = Warning): bool =
   ## Fetch heads into refs/remotes/<remote>/ so branch names can be resolved.
   if remote.len == 0:
     return false
-
-  var args: seq[string] = @[]
-  if ShallowClones in context().flags:
-    args.add "--depth=1"
-  args.add remote
-  args.add "+refs/heads/*:refs/remotes/" & remote & "/*"
-  let (outp, status) = exec(GitFetchHeads, path, args, errorReportLevel)
+  let (outp, status) = exec(GitFetchHeads, path, branchFetchArgs(remote), errorReportLevel)
   if status != RES_OK:
     message(errorReportLevel, path, "could not fetch remote heads:", outp)
   status == RES_OK
 
 proc fetchRemoteHeadsAndTagsByName(path: Path; remote: string; errorReportLevel: MsgKind = Warning): bool =
-  ## Fetch heads and tags in a single network round-trip.
-  if remote.len == 0:
-    return false
-
-  var args: seq[string] = @[]
-  if ShallowClones in context().flags:
-    args.add "--depth=1"
-  args.add remote
-  args.add "+refs/heads/*:refs/remotes/" & remote & "/*"
-  args.add "+refs/tags/*:refs/remotes/" & remote & "/tags/*"
-
-  let (outp, status) = exec(GitFetch, path, args, errorReportLevel)
-  if status != RES_OK:
-    message(errorReportLevel, path, "could not fetch remote heads/tags:", outp)
-  status == RES_OK
+  fetchRemoteTagsByName(path, remote, errorReportLevel) and
+    fetchRemoteHeadsByName(path, remote, errorReportLevel)
 
 proc fetchRemoteHeads*(path: Path; origin = "origin"; errorReportLevel: MsgKind = Warning): bool =
   let remote = resolveRemoteName(path, origin, errorReportLevel)
@@ -420,14 +471,16 @@ proc resolveRemoteName*(path: Path; origin = "origin"; errorReportLevel: MsgKind
 
   let remotes = listRemotes(path)
   if result notin remotes:
-    if origin in remotes:
-      let (_, status) = exec(GitRemoteRename, path, [origin, result], Debug)
-      if status != RES_OK:
-        message(errorReportLevel, path, "could not rename remote '" & origin & "' to '" & result & "'")
-        return ""
-      discard ensureRemoteUrl(path, origin, canonicalUrl, errorReportLevel)
-    else:
-      discard ensureRemoteUrl(path, result, canonicalUrl, errorReportLevel)
+    if not ensureRemoteUrl(path, result, canonicalUrl, errorReportLevel):
+      return ""
+
+    let originRefs = "refs/remotes/" & origin & "/"
+    let (headRef, status) = execQuiet(GitSymbolicRef, path, [originRefs & "HEAD"])
+    let originHead = headRef.strip()
+    if status == RES_OK and originHead.startsWith(originRefs):
+      let atlasRefs = "refs/remotes/" & result & "/"
+      discard execQuiet(GitSymbolicRef, path,
+        [atlasRefs & "HEAD", atlasRefs & originHead.substr(originRefs.len)])
 
   if $context().proxy != "":
     try:
@@ -588,6 +641,22 @@ proc findOriginTip*(path: Path; origin = "origin"; errorReportLevel: MsgKind = W
   let repo = loadRepoMetadata(path, origin, errorReportLevel = errorReportLevel, isLocalOnly = isLocalOnly)
   findOriginTip(repo, errorReportLevel)
 
+proc hasTagMirror(repo: RepoMetadata): bool =
+  if repo.remoteName.len == 0:
+    return false
+  let (value, status) = execQuiet(GitConfig, repo.path,
+    ["--local", "--get", tagMirrorKey(repo.remoteName)])
+  status == RES_OK and value.strip() == "true"
+
+proc releaseTagRefs(repo: RepoMetadata): seq[string] =
+  if repo.hasTagMirror():
+    return @[atlasTagRefs(repo.remoteName)]
+
+  # Older checkouts may only have local or legacy remote-tracking tags.
+  result = @["refs/tags"]
+  if repo.remoteName.len > 0:
+    result.add "refs/remotes/" & repo.remoteName & "/tags"
+
 proc tagRefsSnapshot*(repo: RepoMetadata; errorReportLevel: MsgKind = Debug): string =
   ## Returns the tag refs used for release discovery, including their targets.
   ##
@@ -596,9 +665,7 @@ proc tagRefsSnapshot*(repo: RepoMetadata; errorReportLevel: MsgKind = Debug): st
   if not isGitDir(repo.path):
     return
 
-  var refs = @["--format=%(refname) %(objectname)", "refs/tags"]
-  if repo.remoteName.len > 0:
-    refs.add "refs/remotes/" & repo.remoteName & "/tags"
+  let refs = @["--format=%(refname) %(objectname)"] & releaseTagRefs(repo)
   let (outp, status) = exec(GitForEachRef, repo.path, refs, errorReportLevel)
   if status == RES_OK:
     result = outp.strip()
@@ -606,10 +673,9 @@ proc tagRefsSnapshot*(repo: RepoMetadata; errorReportLevel: MsgKind = Debug): st
 proc collectTaggedVersions*(repo: RepoMetadata; errorReportLevel: MsgKind = Debug): seq[VersionTag] =
   let tip = findOriginTip(repo, errorReportLevel)
 
-  let localTags = "refs/tags"
-  var refs: seq[string] = @["--format=%(objectname) %(refname)", localTags]
-  if repo.remoteName.len > 0:
-    refs.add "refs/remotes/" & repo.remoteName & "/tags"
+  const format = "--format=%(if)%(*objectname)%(then)%(*objectname)%(else)" &
+    "%(objectname)%(end) %(refname)"
+  let refs = @[format] & releaseTagRefs(repo)
   let (outp, status) = exec(GitForEachRef, repo.path, refs, errorReportLevel)
   if status == RES_OK:
     result = parseTaggedVersions(outp)
@@ -695,9 +761,24 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
       processSpecial(cc)
       return
 
+  let useTagMirror = not isFullCommit and repo.hasTagMirror()
+  if useTagMirror:
+    let tagName = if query.startsWith("refs/tags/"): query.substr("refs/tags/".len) else: query
+    let tagRef = atlasTagRefs(repo.remoteName) & "/" & tagName & "^{commit}"
+    let (cc, status) = execQuiet(GitRevParse, repo.path, ["--verify", "--end-of-options", tagRef])
+    if status == RES_OK:
+      processSpecial(cc)
+      return
+
   # A bare rev-parse echoes a full hash even when its object is absent.
   let verifyArgs = ["--verify", "--end-of-options", query & "^{commit}"]
   var (commit, status) = execQuiet(GitRevParse, repo.path, verifyArgs)
+  if status == RES_OK and useTagMirror:
+    let (refName, _) = execQuiet(GitRevParse, repo.path,
+      ["--symbolic-full-name", "--verify", "--end-of-options", query])
+    if refName.startsWith("refs/tags/"):
+      status = ResultCode(1)
+
   if status != RES_OK and repo.remoteName.len > 0:
     if isFullCommit:
       # A commit may be advertised outside the heads and tags we normally fetch.
@@ -918,7 +999,7 @@ proc hasNewTags*(path: Path; origin = "origin"): Option[tuple[outdated: bool, ne
   info path, "checking is package is up to date..."
 
   # TODO: does --update-shallow fetch tags on a shallow repo?
-  let localTags = collectTaggedVersions(path, origin, isLocalOnly = true).toHashSet()
+  let localTags = collectTaggedVersions(path, origin).toHashSet()
 
   let url = getRemoteUrl(path, origin)
   if url.len == 0:
@@ -930,25 +1011,24 @@ proc hasNewTags*(path: Path; origin = "origin"): Option[tuple[outdated: bool, ne
     warn path, "git list remote tags failed, skipping"
     return none(tuple[outdated: bool, newTags: int])
 
-  if remoteTags > localTags:
-    warn path, "got new versions:", $(remoteTags - localTags)
-    return some((true, remoteTags.len() - localTags.len()))
+  let newTags = remoteTags - localTags
+  if newTags.len > 0:
+    warn path, "got new versions:", $newTags
+    return some((true, newTags.len))
   elif remoteTags.len() == 0:
-    info path, "no local tags found, checking for new commits"
+    info path, "no remote tags found"
     return none(tuple[outdated: bool, newTags: int])
 
   return some((false, 0))
 
 proc remoteRefsSnapshot(path: Path; remote: string; onlyTags: bool): tuple[ok: bool, refs: string] =
-  let refsPrefix =
-    if onlyTags:
-      "refs/remotes/" & remote & "/tags"
-    else:
-      "refs/remotes/" & remote
+  var refs = @["--format=%(objectname) %(refname)", atlasTagRefs(remote)]
+  if not onlyTags:
+    refs.add "refs/remotes/" & remote
   let (outp, status) = exec(
     GitForEachRef,
     path,
-    ["--format=%(objectname) %(refname)", refsPrefix],
+    refs,
     Debug
   )
   if status != RES_OK:
@@ -971,6 +1051,8 @@ proc countUpdatedRefs(beforeRefs, afterRefs: string): int =
     let refCommit = parts[0]
     if refName notin beforeByRef or beforeByRef[refName] != refCommit:
       inc result
+    beforeByRef.del(refName)
+  result += beforeByRef.len
 
 proc updateRemote*(path: Path; remote: string; onlyTags = false): bool =
   if remote.len == 0:
@@ -1012,18 +1094,22 @@ proc updateRemote*(path: Path; remote: string; onlyTags = false): bool =
       warn(path, "updated remote: " & remote)
     return true
 
-proc syncRemoteRefs(path: Path; srcRemote, dstRemote: string; errorReportLevel: MsgKind = Warning): bool =
+proc syncRemoteRefs(path: Path; srcRemote, dstRemote: string; onlyTags: bool): bool =
   if srcRemote.len == 0 or dstRemote.len == 0:
     return false
   if srcRemote == dstRemote:
     return true
 
-  let refspec = "+refs/remotes/" & srcRemote & "/*:refs/remotes/" & dstRemote & "/*"
-  let (outp, status) = exec(GitFetch, path, [".", refspec], errorReportLevel)
-  if status != RES_OK:
-    message(errorReportLevel, path,
-      "could not sync remote refs from '" & srcRemote & "' to '" & dstRemote & "':", outp)
-  status == RES_OK
+  let (_, tagStatus) = execQuiet(GitFetch, path, tagSyncArgs(srcRemote, dstRemote))
+  if tagStatus != RES_OK:
+    return false
+  let (_, configStatus) = execQuiet(GitConfig, path, tagMirrorConfigArgs(dstRemote))
+  if configStatus != RES_OK:
+    return false
+  if not onlyTags:
+    let (_, branchStatus) = execQuiet(GitFetch, path, branchSyncArgs(srcRemote, dstRemote))
+    return branchStatus == RES_OK
+  true
 
 proc updateRepo*(path: Path; origin = "origin"; onlyTags = false) =
   ## updates all remotes for the repo
@@ -1039,39 +1125,23 @@ proc updateRepo*(path: Path; origin = "origin"; onlyTags = false) =
     else:
       ""
 
-  let remotes = listRemotes(path)
-  if remotes.len == 0:
+  let updates = remoteUpdates(path, canonicalRemote, origin)
+  if updates.len == 0:
     info path, "no remotes found; cannot update"
     return
 
-  # Prefer canonical qualified remote first so aliases like `origin`
-  # can sync from it without additional network fetches.
-  var orderedRemotes: seq[string] = @[]
-  if canonicalRemote.len > 0 and canonicalRemote in remotes:
-    orderedRemotes.add canonicalRemote
-  for remote in remotes:
-    if remote != canonicalRemote:
-      orderedRemotes.add remote
-
   var hasErrors = false
-  var updatedByUrl: seq[tuple[url: string, remote: string]] = @[]
-  for remote in orderedRemotes:
-    let remoteUrl = getRemoteUrlFor(path, remote)
-
-    if remoteUrl.len > 0:
-      var syncedFrom = ""
-      for it in updatedByUrl:
-        if it.url == remoteUrl:
-          syncedFrom = it.remote
-          break
-      if syncedFrom.len > 0:
-        info path, "skipping remote '" & remote & "'; same URL as '" & syncedFrom & "'"
-        if not syncRemoteRefs(path, syncedFrom, remote, Debug):
-          warn path, "could not sync remote alias refs '" & syncedFrom & "' -> '" & remote & "'"
+  var updated: HashSet[string]
+  for update in updates:
+    if update.aliasOf in updated:
+      if syncRemoteRefs(path, update.aliasOf, update.name, onlyTags):
+        updated.incl update.name
         continue
-      updatedByUrl.add (remoteUrl, remote)
+      warn path, "could not sync remote alias refs '" & update.aliasOf & "' -> '" & update.name & "'"
 
-    if not updateRemote(path, remote, onlyTags):
+    if updateRemote(path, update.name, onlyTags):
+      updated.incl update.name
+    else:
       hasErrors = true
 
   if hasErrors:
@@ -1086,18 +1156,15 @@ proc updateRepo*(path: Path; origin = "origin"; onlyTags = false) =
       info(path, "successfully updated repo")
 
 proc fetchRemoteTagsByName(path: Path; remote: string; errorReportLevel: MsgKind = Warning): bool =
-  ## Fetch tags into refs/remotes/<remote>/tags/ instead of refs/tags/.
+  ## Fetch and prune this remote's Atlas tag mirror.
   if remote.len == 0:
     return false
-  var args: seq[string] = @[]
-  if ShallowClones in context().flags:
-    args.add "--depth=1"
-  args.add remote
-  args.add "+refs/tags/*:refs/remotes/" & remote & "/tags/*"
-  let (outp, status) = exec(GitFetch, path, args, errorReportLevel)
+  let (outp, status) = exec(GitFetch, path, tagFetchArgs(remote), errorReportLevel)
   if status != RES_OK:
     message(errorReportLevel, path, "could not fetch remote tags:", outp)
-  result = status == RES_OK
+    return false
+  let (_, configStatus) = exec(GitConfig, path, tagMirrorConfigArgs(remote), errorReportLevel)
+  result = configStatus == RES_OK
 
 proc fetchRemoteTags*(path: Path; origin = "origin"; errorReportLevel: MsgKind = Warning): bool =
   let remote = resolveRemoteName(path, origin, errorReportLevel)
