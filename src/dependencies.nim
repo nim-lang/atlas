@@ -133,6 +133,8 @@ proc registerReleaseDependencies(
 
   for feature, rq in release.features:
     for pkgUrl, interval in items(rq):
+      # Collect candidates even before a feature is requested. Another
+      # dependency can enable it through a Nimble requirement.
       if interval.isSpecial:
         let commit = interval.extractSpecificCommit()
         nc.explicitVersions.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).incl(VersionTag(v: Version($(interval)), c: commit))

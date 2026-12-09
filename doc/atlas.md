@@ -93,6 +93,10 @@ What still has to agree:
 - Two incompatible root requirements still conflict, including a root commit pin
   paired with a root `#head` that points elsewhere.
 - A commit pin means that exact commit, not any later commit containing it.
+- If a full commit hash is missing locally, Atlas tries to fetch it by hash.
+  An unavailable commit rules out the releases or enabled features that
+  require it. If the requirement is mandatory, Atlas reports the conflict
+  with the package and commit hash.
 
 When requirements conflict:
 

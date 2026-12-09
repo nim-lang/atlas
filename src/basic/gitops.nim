@@ -670,11 +670,13 @@ proc shortToCommit*(path: Path, short: CommitHash): CommitHash =
     if vtags.len() == 1:
       result = vtags[0].c
 
-proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag, errorReportLevel: MsgKind = Warning): VersionTag =
+proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
+                    errorReportLevel: MsgKind = Warning): VersionTag =
   if vtag.version.isHead():
     return findOriginTip(repo, errorReportLevel)
 
   let query = vtag.version.string.substr(1)
+  let isFullCommit = initCommitHash(query, FromNimbleFile).isFull()
 
   template processSpecial(cc: string) =
     let vtags = parseTaggedVersions(cc, requireVersions = false)
@@ -685,31 +687,39 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag, errorReportLevel: 
     info repo.path, "expandSpecial: ", $vtag, "result:", repr result
 
   result = VersionTag(v: vtag.version, c: initCommitHash("", FromHead))
-  var cc = readGitRef(repo.path, "refs/heads/" & query)
-  if cc.len == 0 and repo.remoteName.len > 0:
-    cc = readGitRef(repo.path, "refs/remotes/" & repo.remoteName & "/" & query)
-  if cc.len > 0:
-    processSpecial(cc)
-    return
-
-  var (revParseOut, status) = exec(GitRevParse, repo.path, [query], errorReportLevel)
-  if status == RES_OK:
-    cc = revParseOut
-    processSpecial(cc)
-  else:
-    if repo.remoteName.len == 0:
-      message(errorReportLevel, repo.path, "could not resolve remote from canonical '" & repo.origin & "'")
+  if not isFullCommit:
+    var cc = readGitRef(repo.path, "refs/heads/" & query)
+    if cc.len == 0 and repo.remoteName.len > 0:
+      cc = readGitRef(repo.path, "refs/remotes/" & repo.remoteName & "/" & query)
+    if cc.len > 0:
+      processSpecial(cc)
       return
-    let remoteRef = repo.remoteName & "/" & query
-    var (ccRemote, statusRemote) = exec(GitRevParse, repo.path, [remoteRef], errorReportLevel)
-    if statusRemote != RES_OK and fetchRemoteHeadsByName(repo.path, repo.remoteName, errorReportLevel):
-      repo.remoteRef = resolveRemoteTipRef(repo.path, repo.remoteName)
-      repo.originTip = tipFromRef(repo.path, repo.remoteName, repo.remoteRef, errorReportLevel, repo.isLocalOnly)
-      (ccRemote, statusRemote) = exec(GitRevParse, repo.path, [remoteRef], errorReportLevel)
-    if statusRemote == RES_OK:
-      processSpecial(ccRemote)
+
+  # A bare rev-parse echoes a full hash even when its object is absent.
+  let verifyArgs = ["--verify", "--end-of-options", query & "^{commit}"]
+  var (commit, status) = execQuiet(GitRevParse, repo.path, verifyArgs)
+  if status != RES_OK and repo.remoteName.len > 0:
+    if isFullCommit:
+      # A commit may be advertised outside the heads and tags we normally fetch.
+      var fetchArgs = @["--no-tags"]
+      if ShallowClones in context().flags:
+        fetchArgs.add "--depth=1"
+      fetchArgs.add [repo.remoteName, query]
+      let (_, fetchStatus) = execQuiet(GitFetch, repo.path, fetchArgs)
+      if fetchStatus == RES_OK:
+        (commit, status) = execQuiet(GitRevParse, repo.path, verifyArgs)
     else:
-      message(errorReportLevel, repo.path, "could not expand special version:", $vtag)
+      let remoteArgs = ["--verify", "--end-of-options", repo.remoteName & "/" & query & "^{commit}"]
+      (commit, status) = execQuiet(GitRevParse, repo.path, remoteArgs)
+      if status != RES_OK and fetchRemoteHeadsByName(repo.path, repo.remoteName, Debug):
+        repo.remoteRef = resolveRemoteTipRef(repo.path, repo.remoteName)
+        repo.originTip = tipFromRef(
+          repo.path, repo.remoteName, repo.remoteRef, errorReportLevel, repo.isLocalOnly)
+        (commit, status) = execQuiet(GitRevParse, repo.path, remoteArgs)
+  if status == RES_OK:
+    processSpecial(commit)
+  else:
+    message(errorReportLevel, repo.path, "could not resolve special version to a commit:", $vtag.version)
 
 proc expandSpecial*(path: Path; origin = "origin"; vtag: VersionTag, errorReportLevel: MsgKind = Warning): VersionTag =
   var repo = loadRepoMetadata(path, origin, errorReportLevel = errorReportLevel)
