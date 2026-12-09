@@ -38,6 +38,15 @@ If you're using Nimble you can install the latest Atlas with:
 nimble install "https://github.com/nim-lang/atlas@#head"
 ```
 
+## Nix installation
+
+```sh
+nix profile install 'github:nim-lang/atlas?dir=packaging/nix'
+```
+
+From a checkout, run `nix build ./packaging/nix`. Run
+`nix flake check ./packaging/nix` to build the package and test a Git-backed install.
+
 ## Windows installation
 
 From PowerShell, run the native Windows installer:
