@@ -334,9 +334,9 @@ proc hasSatisfiedFeatureDeps(graph: DepGraph; pkg: Package;
 
   true
 
-proc collectUnsatisfiedContextFeatures(graph: DepGraph): seq[string] =
-  ## Compare requested features with SAT-selected package features.
-  var requested = context().features.toSeq()
+proc validateContextFeatures(graph: DepGraph; requestedFeatures: var HashSet[string]): seq[string] =
+  ## Drop saved defines for absent packages and report unsatisfied feature requests.
+  var requested = requestedFeatures.toSeq()
   if not graph.root.isNil:
     let rel = graph.root.activeNimbleRelease()
     if not rel.isNil:
@@ -384,7 +384,10 @@ proc collectUnsatisfiedContextFeatures(graph: DepGraph): seq[string] =
 
     # Ignore features that are not declared in the selected nimble release.
     if not matchedPkg:
-      result.add(qualified & " (no active package matched '" & pkgName & "')")
+      if raw in context().keptFeatures and raw notin context().features:
+        requestedFeatures.excl raw
+      else:
+        result.add(qualified & " (no active package matched '" & pkgName & "')")
     elif declaredInNimble and not featureSatisfied:
       result.add qualified
 
@@ -817,10 +820,10 @@ proc checkDuplicateModules(graph: var DepGraph) =
     let dupeList = dupePkgs.toSeq()
     let preferredPkg = chooseDuplicatePackage(graph, name, dupeList)
     if not preferredPkg.isNil:
-      notice "atlas:resolved", "selecting duplicate package:", name, "with:", preferredPkg.url.projectName
+      notice "atlas:resolved", "selected", preferredPkg.url.fullName(), "for duplicate package", name
       for pkg in dupeList:
         if pkg != preferredPkg:
-          notice "atlas:resolved", "deactivating duplicate package:", pkg.url.projectName
+          debug "atlas:resolved", "deactivating duplicate package:", pkg.url.fullName()
           pkg.active = false
       continue
 
@@ -836,10 +839,10 @@ proc checkDuplicateModules(graph: var DepGraph) =
       notice "atlas:resolved", "overriding package:", name, "with:", $pkgUrl
       for pkg in dupePkgs:
         if pkg.url != pkgUrl:
-          notice "atlas:resolved", "deactivating duplicate package:", pkg.url.projectName
+          debug "atlas:resolved", "deactivating duplicate package:", pkg.url.fullName()
           pkg.active = false
         else:
-          notice "atlas:resolved", "activating duplicate package:", pkg.url.projectName
+          debug "atlas:resolved", "activating duplicate package:", pkg.url.fullName()
   
   if unhandledDuplicates.len > 0:
     error "Invalid solution requiring duplicate module names found: " & unhandledDuplicates.join(", ")
@@ -1068,7 +1071,8 @@ proc activateGraph*(graph: DepGraph): tuple[paths: seq[CfgPath], features: seq[s
         info pkg.url.projectName, "Checked out to:", $pkg.activeVersion.commit().short(), "at:", pkg.ondisk.relativeToWorkspace()
         discard checkoutGitCommitFull(pkg.ondisk, pkg.activeVersion.commit())
 
-  let unsatisfiedFeatures = collectUnsatisfiedContextFeatures(graph)
+  var requestedFeatures = context().features + context().keptFeatures
+  let unsatisfiedFeatures = graph.validateContextFeatures(requestedFeatures)
   if unsatisfiedFeatures.len > 0:
     error "atlas:graph", "requested feature(s) were not able to be satisfied:", unsatisfiedFeatures.join(", ")
 
@@ -1076,8 +1080,8 @@ proc activateGraph*(graph: DepGraph): tuple[paths: seq[CfgPath], features: seq[s
     notice "atlas:graph", "Running build steps"
     runBuildSteps(graph)
 
-  # Add feature defines for --feature:FOO flags (root project features without prefix)
-  for feature in context().features:
+  # Add defines for explicit requests and saved features of active packages.
+  for feature in requestedFeatures:
     result.features.addUniqueFeature graph.canonicalFeatureDefine(feature)
 
   # Record requested features for introspection and compiler defines.

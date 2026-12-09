@@ -4,6 +4,7 @@ import std / [strutils, os, uri, jsonutils, json, tables, sequtils, sets, tempfi
 import std/terminal
 
 import basic/[sattypes, context, reporters, pkgurls, compiledpatterns, versions]
+from basic/gitops import getCanonicalUrl, remoteNameFromGitUrl
 import basic/configutils
 import basic/[deptypes, nimblecontext, deptypesjson]
 import dependencies
@@ -13,6 +14,12 @@ import atlas, confighandler
 
 ensureGitHttpServer()
 
+proc addFixtureReleaseTag(tag: string) =
+  # The fixture extends the releases advertised by the test remote.
+  let remote = remoteNameFromGitUrl(getCanonicalUrl(Path"."))
+  doAssert remote.len > 0
+  exec "git update-ref " & quoteShell("refs/atlas/tags/" & remote & "/" & tag) & " HEAD"
+
 proc setupProjTest() =
   withDir "deps" / "proj_a":
     writeFile("proj_a.nimble", dedent"""
@@ -21,7 +28,7 @@ proc setupProjTest() =
       requires "proj_feature_dep >= 1.0.0"
     """)
     exec "git commit -a -m \"feat: add proj_a.nimble\""
-    exec "git tag v1.2.0"
+    addFixtureReleaseTag("v1.2.0")
 
   removeDir "proj_feature_dep"
   createDir "proj_feature_dep"
@@ -290,7 +297,7 @@ suite "test global features":
           """ % [toWindowsFileUrl("file://" & $featureDepPath)])
           exec "git add proj_a.nimble"
           exec "git commit -m \"feat: add proj_a feature dep for atlasRun test\""
-          exec "git tag v1.2.0"
+          addFixtureReleaseTag("v1.2.0")
 
         setContext(AtlasContext())
         atlasRun(@[
@@ -369,7 +376,7 @@ suite "test global features":
           """ % [toWindowsFileUrl("file://" & $featureDepPath)])
           exec "git add proj_a.nimble"
           exec "git commit -m \"feat: add proj_a feature deps for --features test\""
-          exec "git tag v1.2.0"
+          addFixtureReleaseTag("v1.2.0")
 
         setContext(AtlasContext())
         atlasRun(@[
@@ -481,7 +488,7 @@ suite "test global features":
           """)
           exec "git add proj_a.nimble"
           exec "git commit -m \"feat: add empty marker feature\""
-          exec "git tag -f v1.2.0"
+          addFixtureReleaseTag("v1.2.0")
 
         writeFile(rootNimble, "requires \"proj_a[marker]\"\n")
 
@@ -563,7 +570,7 @@ suite "test global features":
           """ % [toWindowsFileUrl("file://" & $featureDepPath)])
           exec "git add proj_a.nimble"
           exec "git commit -m \"feat: add proj_a feature dep for keepFeatures test\""
-          exec "git tag v1.2.0"
+          addFixtureReleaseTag("v1.2.0")
 
         writeFile("nim.cfg", dedent"""
         --define:"features.proj_a.testing"
@@ -580,6 +587,61 @@ suite "test global features":
 
         check dirExists("deps" / "proj_feature_dep")
         check "deps/proj_feature_dep" in readFile("nim.cfg")
+
+  test "atlasRun install drops saved features for a removed dependency":
+    setAtlasVerbosity(Error)
+    let workspace = createTempDir("atlas-keep-features-", "")
+    defer: removeDir(workspace)
+    let component = workspace / "repos" / "sample-component"
+    createDir(component)
+    withDir component:
+      writeFile("sample_component.nimble", dedent"""
+        name = "sample_component"
+        version = "1.0.0"
+        feature "extras":
+          discard
+        """)
+      exec "git init -q"
+      exec "git add sample_component.nimble"
+      exec "git commit -qm initial"
+      exec "git tag v1.0.0"
+
+    withDir workspace:
+      createDir("deps" / ".cache")
+      writeFile("deps" / ".cache" / "packages.json", "[]\n")
+      let rootFeatures = dedent"""
+        feature "preview":
+          discard
+        feature "async_io":
+          discard
+        """
+      writeFile("root.nimble", "requires \"file://./repos/sample-component >= 1.0.0 [extras]\"\n" &
+        rootFeatures)
+      writeFile("nim.cfg", "--define:localSetting\n")
+
+      setContext(AtlasContext())
+      atlasRun(@["install", "--features:preview,async_io", "--noexec"])
+      require atlasErrors() == 0
+      let initialCfg = readFile("nim.cfg")
+      check "features.sample_component.extras" in initialCfg
+      check "feature.sample_component.extras" in initialCfg
+
+      writeFile("root.nimble", rootFeatures)
+      setContext(AtlasContext())
+      atlasRun(@["install", "-k", "--feature:sample_component.extras", "--noexec"])
+      check atlasErrors() == 1
+      check readFile("nim.cfg") == initialCfg
+
+      resetAtlasReporter()
+      setContext(AtlasContext())
+      atlasRun(@["install", "-k", "--noexec"])
+      require atlasErrors() == 0
+      let updatedCfg = readFile("nim.cfg")
+      check "features.sample_component.extras" notin updatedCfg
+      check "feature.sample_component.extras" notin updatedCfg
+      check "--define:localSetting" in updatedCfg
+      check "features.root.preview" in updatedCfg
+      check "features.root.async_io" in updatedCfg
 
   test "broken feature does not block other selected features":
       setAtlasVerbosity(Error)
@@ -627,7 +689,7 @@ suite "test global features":
           """ % [toWindowsFileUrl("file://" & $featureDepPath)])
           exec "git add proj_a.nimble"
           exec "git commit -m \"feat: add mixed valid/broken features for solver test\""
-          exec "git tag v1.2.0"
+          addFixtureReleaseTag("v1.2.0")
 
         setContext(AtlasContext())
         context().nameOverrides = Patterns()

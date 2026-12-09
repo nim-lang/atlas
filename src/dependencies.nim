@@ -133,6 +133,8 @@ proc registerReleaseDependencies(
 
   for feature, rq in release.features:
     for pkgUrl, interval in items(rq):
+      # Collect candidates even before a feature is requested. Another
+      # dependency can enable it through a Nimble requirement.
       if interval.isSpecial:
         let commit = interval.extractSpecificCommit()
         nc.explicitVersions.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).incl(VersionTag(v: Version($(interval)), c: commit))
@@ -281,9 +283,6 @@ proc loadDependency*(
           discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
       if UpdateRepos in context().flags:
         gitops.updateRepo(pkg.ondisk)
-        if not pkg.isLocalOnly:
-          var repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
-          discard gitops.fetchRemoteTags(repo)
         
     else:
       pkg.state = Error
@@ -314,11 +313,12 @@ proc processPendingPackages(
       of NotInitialized:
         initializingPkgs.add pkg.projectName
       of Found:
-        processingPkgs.add pkg.projectName
+        if not pkg.isRoot:
+          processingPkgs.add pkg.projectName
       else:
         discard
     if initializingPkgs.len() > 0:
-      notice root.projectName, "Initializing packages:", initializingPkgs.join(", ")
+      info root.projectName, "Initializing packages:", initializingPkgs.join(", ")
     if processingPkgs.len() > 0:
       notice root.projectName, "Processing packages:", processingPkgs.join(", ")
 
@@ -399,9 +399,6 @@ proc processPendingPackages(
                 discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
             if UpdateRepos in context().flags:
               gitops.updateRepo(pkg.ondisk)
-              if not pkg.isLocalOnly:
-                var repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
-                discard gitops.fetchRemoteTags(repo)
             trace pkg.projectName, "expanded pkg:", pkg.repr
             processing = true
           else:
@@ -461,8 +458,6 @@ proc expandGraph*(
 
   result = DepGraph(root: root, mode: mode)
   nc.packageToDependency[root.url] = root
-
-  notice "atlas:expand", "Expanding packages for:", $root.projectName
 
   # Explicit-version traversal can discover additional dependencies.
   # Re-run package processing until no new packages are introduced.

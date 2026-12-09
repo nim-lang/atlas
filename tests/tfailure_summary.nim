@@ -90,6 +90,17 @@ if paramCount() > 0 and paramStr(1) == "reporter-child":
   stdout.writeLine "reset-count=" & $atlasErrors()
   quit 0
 
+if paramCount() > 0 and paramStr(1) == "repeated-messages-child":
+  setAtlasNoColors(true)
+  setAtlasVerbosity(Notice)
+  for _ in 1..3:
+    notice "atlas:expand", "expanding packages"
+    warn "atlas:nimblecontext", "conflicting package URL:", "second URL"
+  warn "atlas:nimblecontext", "conflicting package URL:", "third URL"
+  resetAtlasReporter()
+  notice "atlas:expand", "expanding packages"
+  quit 0
+
 suite "CLI failure summary":
   test "failed install preserves config and prints a final failure footer":
     let base = getTempDir() / "atlas_failure_summary"
@@ -111,6 +122,7 @@ suite "CLI failure summary":
     check readFile(failureDir / "nim.cfg") == "sentinel configuration\n"
     check "error summary:" in failed.output
     check "dependency conflict:" in failed.output
+    check failed.output.count("expanding root package at:") == 1
     let failureSummary = failed.output.find("error summary:")
     check failureSummary >= 0
     check "dependency conflict:" in failed.output[failureSummary .. ^1]
@@ -142,3 +154,10 @@ suite "CLI failure summary":
       check "failure " & $index in footer
     check "count=7" in footer
     check footer.strip().endsWith("reset-count=0")
+
+  test "identical notices and warnings print once per command":
+    let child = runProgram(getAppFilename(), @["repeated-messages-child"], os.getCurrentDir())
+    check child.exitCode == 0
+    check child.output.count("expanding packages") == 2
+    check child.output.count("conflicting package URL: second URL") == 1
+    check child.output.count("conflicting package URL: third URL") == 1

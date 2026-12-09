@@ -93,6 +93,10 @@ What still has to agree:
 - Two incompatible root requirements still conflict, including a root commit pin
   paired with a root `#head` that points elsewhere.
 - A commit pin means that exact commit, not any later commit containing it.
+- If a full commit hash is missing locally, Atlas tries to fetch it by hash.
+  An unavailable commit rules out the releases or enabled features that
+  require it. If the requirement is mandatory, Atlas reports the conflict
+  with the package and commit hash.
 
 When requirements conflict:
 
@@ -109,6 +113,8 @@ When requirements conflict:
   an error summary, repeating up to five recent errors so the failure stays visible.
 - Every command ends with a clear success or failure footer. The footer remains
   visible at error-only verbosity.
+- Atlas prints identical notices and warnings once per command. Parallel
+  updates summarize completed fetches and report individual failures.
 
 
 ## No magic
@@ -266,6 +272,14 @@ The linked project will be added to this project's Nimble file if it's not alrea
 
 Note, that the other project's `nameOverrides` and `urlOverrides` *aren't* imported. You may need to import the name-overrides to properly use the deps. This is due to the triplet-naming above.
 
+Use `--only` to link just the given project. Atlas resolves its Nimble
+requirements using the current workspace's checkouts and configuration.
+The linked project can be linked before its first `atlas install`.
+
+```
+  atlas link --only ../other-project
+```
+
 ### Unlink <package>
 
 Remove a linked package from the current project, including its `nimble-link`
@@ -291,7 +305,10 @@ dependencies linked:
 It also creates or patches a `nim.cfg` file with the required `--path` entries.
 
 `atlas update [filter]` updates dependency remote refs in `deps/`, optionally filtered by package name or URL.
-
+Atlas mirrors each dependency's origin tags in `refs/atlas/tags/<remote>/`.
+It refreshes moved tags, prunes deleted tags from the mirror, and uses the
+mirror for release discovery after the first successful refresh. Local
+branches and ordinary Git tags are preserved.
 
 If a `<package name>` is given instead the name is first translated into an URL
 via `packages.json` or via a github search.
@@ -312,7 +329,9 @@ Features in Nimble files enable optional requirements for things different scena
 Pass `--feature=foobar` to enable a feature in the root package or
 `--feature=dependency.foobar` to enable one in a dependency. Feature requests
 apply to the current command. Pass `--keepFeatures` or `-k` to reuse feature
-defines from the current `nim.cfg`.
+defines from the current `nim.cfg`. Atlas drops saved defines for packages absent
+from the resolved dependency graph when it regenerates its section of `nim.cfg`.
+An explicit feature request for an absent package still reports an error.
 
 Pass `--allFeatures` to enable every feature declared by the root package.
 Dependency features can still be requested with a qualified `--feature` flag

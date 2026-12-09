@@ -6,7 +6,7 @@
 #    distribution, for details about the copyright.
 #
 
-import std / [terminal, paths]
+import std / [terminal, paths, sets]
 export paths
 
 type
@@ -28,6 +28,7 @@ type
     errors*: int
     messages: seq[(MsgKind, string, seq[string])] # delayed output
     recentErrors: seq[(string, seq[string])]
+    reportedMessages: HashSet[(MsgKind, string, seq[string])]
 
   AtlasFatalError* = object of CatchableError
 
@@ -48,11 +49,15 @@ proc setAtlasAssertOnError*(err: bool) =
 proc atlasErrors*(): int =
   atlasReporter.errors
 
+proc resetAtlasMessageHistory*() =
+  atlasReporter.reportedMessages.clear()
+
 proc resetAtlasReporter*() =
   atlasReporter.warnings = 0
   atlasReporter.errors = 0
   atlasReporter.messages.setLen 0
   atlasReporter.recentErrors.setLen 0
+  resetAtlasMessageHistory()
 
 proc setAtlasErrorsColor*(color: ForegroundColor) =
   atlasReporter.errorsColor = color
@@ -161,6 +166,9 @@ proc message(c: var Reporter; k: MsgKind; p: string, args: openArray[string]) =
     c.recentErrors.add (p, @args)
     if c.recentErrors.len > 5:
       c.recentErrors.delete(0)
+  if k in {Warning, Notice} and k <= c.verbosity and
+      c.reportedMessages.containsOrIncl((k, p, @args)):
+    return
   writeMessage c, k, p, @args
 
 proc writePendingMessages*(c: var Reporter) =

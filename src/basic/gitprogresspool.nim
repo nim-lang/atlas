@@ -27,6 +27,7 @@ type
     label*: string
     command*: string
     args*: seq[string]
+    followUpArgs*: seq[seq[string]]
     workingDir*: string
 
   GitProgressResult* = object
@@ -58,8 +59,6 @@ type
   GitProgressJobState = object
     label: string
     running: bool
-    finished: bool
-    failed: bool
     progress: GitProgressSnapshot
     lastActivityAt: MonoTime
 
@@ -208,11 +207,6 @@ proc clipText(text: string; width: int): string =
   else:
     result = text[0 ..< width - 2] & ".."
 
-proc shouldRenderState(state: GitProgressJobState; includeFinished: bool): bool =
-  result = state.running or state.finished
-  if result and state.finished and not state.failed and not includeFinished:
-    result = false
-
 proc progressBar(percent: int): string =
   let filled =
     if percent >= 0:
@@ -232,48 +226,36 @@ proc progressBar(percent: int): string =
   result.add "]"
 
 proc progressStatus(state: GitProgressJobState; now: MonoTime): tuple[pct, phase: string] =
-  let status =
-    if state.finished:
-      if state.failed: "failed"
-      else: "success"
-    elif state.running:
-      "running"
-    else:
-      "queued"
   result.pct =
     if state.progress.percent >= 0:
       $state.progress.percent & "%"
     else:
       "--"
   result.phase =
-    if state.finished:
-      status
-    elif state.progress.phase.len > 0:
+    if state.progress.phase.len > 0:
       if state.progress.speed.len > 0:
         state.progress.phase & " " & state.progress.speed
       else:
         state.progress.phase
     else:
-      status
-  if state.running:
-    let
-      idleMs = inMilliseconds(now - state.lastActivityAt)
-      spin = $spinnerFrame()
-    if idleMs >= GitProgressQuietMs:
-      result.phase = "idle " & formatIdleDuration(idleMs) & " " & spin
-    else:
-      result.phase.add " " & spin
+      "running"
+  let
+    idleMs = inMilliseconds(now - state.lastActivityAt)
+    spin = $spinnerFrame()
+  if idleMs >= GitProgressQuietMs:
+    result.phase = "idle " & formatIdleDuration(idleMs) & " " & spin
+  else:
+    result.phase.add " " & spin
 
 proc renderProgressBlock(
     title: string;
     states: seq[GitProgressJobState];
-    now: MonoTime;
-    includeFinished = false
+    now: MonoTime
 ): seq[string] =
   var rows: seq[tuple[label, bar, pct, phase: string]]
   var phaseWidth = 0
   for state in states:
-    if shouldRenderState(state, includeFinished):
+    if state.running:
       let status = progressStatus(state, now)
       phaseWidth = max(phaseWidth, status.phase.len)
       rows.add (
@@ -322,16 +304,6 @@ proc writeInteractiveBlock(lines: seq[string]; lastLines: var int) =
     if atlasReporter.noColors:
       stdout.write line
     else:
-      let isSuccess = " success" in line
-      let isFailed = " failed" in line
-      let color =
-        if isFailed:
-          fgRed
-        elif isSuccess:
-          fgGreen
-        else:
-          fgCyan
-
       let barStart = line.rfind('[')
       let barEnd =
         if barStart >= 0:
@@ -358,7 +330,7 @@ proc writeInteractiveBlock(lines: seq[string]; lastLines: var int) =
         else:
           stdout.write prefix
 
-        stdout.styledWrite(color, styleBright, line[barStart..barEnd], resetStyle)
+        stdout.styledWrite(fgCyan, styleBright, line[barStart..barEnd], resetStyle)
         stdout.write " "
         let percentSpace = line.rfind(' ', percentPos)
         let percentStart =
@@ -370,14 +342,7 @@ proc writeInteractiveBlock(lines: seq[string]; lastLines: var int) =
           stdout.write line[barEnd + 1 .. percentPos]
         if phaseStart >= 0:
           stdout.write " "
-          let msgColor =
-            if isFailed:
-              fgRed
-            elif isSuccess:
-              fgWhite
-            else:
-              fgMagenta
-          stdout.styledWrite(msgColor, line[phaseStart..^1], resetStyle)
+          stdout.styledWrite(fgMagenta, line[phaseStart..^1], resetStyle)
       else:
         stdout.write line
     if idx < lines.high:
@@ -431,6 +396,29 @@ proc readGitProgressOutput(
           progress: snapshot
         )
 
+proc runGitProgressCommand(args: GitProgressWorkerArgs; indexedJob: IndexedGitProgressJob;
+                           commandArgs: seq[string]): GitProgressResult =
+  let job = indexedJob.job
+  var process: Process
+  try:
+    acquire(args.startLock[])
+    try:
+      process = startProcess(job.command, workingDir = job.workingDir, args = commandArgs,
+                             options = {poUsePath, poStdErrToStdOut})
+    finally:
+      release(args.startLock[])
+
+    let readResult = readGitProgressOutput(process, indexedJob.index, job.label, args.events)
+    result = GitProgressResult(output: readResult.output, exitCode: waitForExit(process),
+                               progress: readResult.progress)
+  finally:
+    if process != nil:
+      acquire(args.startLock[])
+      try:
+        close(process)
+      finally:
+        release(args.startLock[])
+
 proc gitProgressWorker(args: GitProgressWorkerArgs) {.thread.} =
   for indexedJob in args.jobs:
     let job = indexedJob.job
@@ -440,28 +428,23 @@ proc gitProgressWorker(args: GitProgressWorkerArgs) {.thread.} =
       label: job.label
     )
 
-    var process: Process
     try:
-      acquire(args.startLock[])
-      try:
-        process = startProcess(
-          job.command,
-          workingDir = job.workingDir,
-          args = job.args,
-          options = {poUsePath, poStdErrToStdOut}
-        )
-      finally:
-        release(args.startLock[])
+      var jobResult = runGitProgressCommand(args, indexedJob, job.args)
+      for commandArgs in job.followUpArgs:
+        if jobResult.exitCode != 0:
+          break
+        let next = runGitProgressCommand(args, indexedJob, commandArgs)
+        jobResult.output.add next.output
+        jobResult.exitCode = next.exitCode
+        jobResult.progress = next.progress
 
-      let readResult = readGitProgressOutput(process, indexedJob.index, job.label, args.events)
-      let exitCode = waitForExit(process)
       args.events.pushEvent GitProgressEvent(
         kind: gpFinished,
         jobIndex: indexedJob.index,
         label: job.label,
-        output: readResult.output,
-        exitCode: exitCode,
-        progress: readResult.progress
+        output: jobResult.output,
+        exitCode: jobResult.exitCode,
+        progress: jobResult.progress
       )
     except CatchableError as exc:
       args.events.pushEvent GitProgressEvent(
@@ -472,13 +455,6 @@ proc gitProgressWorker(args: GitProgressWorkerArgs) {.thread.} =
         exitCode: 1,
         progress: GitProgressSnapshot(phase: "failed", percent: -1)
       )
-    finally:
-      if process != nil:
-        acquire(args.startLock[])
-        try:
-          close(process)
-        finally:
-          release(args.startLock[])
 
 proc runGitProgressJobs*(
     jobs: openArray[GitProgressJob];
@@ -538,8 +514,6 @@ proc runGitProgressJobs*(
         states[ev.jobIndex].lastActivityAt = now
       of gpFinished:
         states[ev.jobIndex].running = false
-        states[ev.jobIndex].finished = true
-        states[ev.jobIndex].failed = ev.exitCode != 0
         states[ev.jobIndex].lastActivityAt = now
         if ev.exitCode == 0:
           states[ev.jobIndex].progress = ev.progress
@@ -579,12 +553,7 @@ proc runGitProgressJobs*(
     joinThread(thread)
 
   if renderInteractive:
-    let lines = renderProgressBlock(title, states, getMonoTime(), includeFinished = true)
-    let renderedBlock = lines.join("\n")
-    if renderedBlock != lastRenderedBlock:
-      writeInteractiveBlock(lines, lastLines)
-    stdout.write "\n"
-    stdout.flushFile()
+    clearInteractiveBlock(lastLines)
 
   deinitLock(eventQueue.lock)
   deinitLock(startLock)

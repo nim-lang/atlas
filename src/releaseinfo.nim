@@ -231,17 +231,16 @@ proc loadPackageReleaseInfo*(
   of ExplicitVersions:
     debug pkg.url.projectName, "traversing dependency found explicit versions:", $result.expandedExplicitVersions
 
-    # Expand short hashes, branches, and #head before loading explicit releases.
+    # Explicit refs discovered in historical releases are candidates. The solver
+    # reports any unsatisfied requirements that affect resolution.
     for version in mitems(result.expandedExplicitVersions):
-      let vtag = gitops.expandSpecial(repo, vtag = version)
+      let vtag = gitops.expandSpecial(repo, vtag = version, errorReportLevel = Debug)
       version = vtag
       debug pkg.url.projectName, "explicit version:", $version, "vtag:", repr vtag
 
     var pendingVersions: seq[VersionTag]
     for version in result.expandedExplicitVersions:
-      if version.commit.isEmpty():
-        warn pkg.url.projectName, "explicit version has empty commit:", $version
-      elif version.toPkgVer() notin pkg.versions:
+      if not version.commit.isEmpty() and version.toPkgVer() notin pkg.versions:
         var reused = false
         if version.isTip or version.version.isCommit():
           for existing, release in pkg.versions:
@@ -271,9 +270,7 @@ proc loadPackageReleaseInfo*(
 
     for version in pendingVersions:
       debug pkg.url.projectName, "check explicit version:", repr version
-      if version.commit.isEmpty():
-        warn pkg.url.projectName, "explicit version has empty commit:", $version
-      elif version.toPkgVer() notin pkg.versions:
+      if version.toPkgVer() notin pkg.versions:
         debug pkg.url.projectName, "add explicit version:", $version
         var releases: seq[(PackageVersion, NimbleRelease)]
         if releases.addRelease(nc, pkg, version):
@@ -295,7 +292,7 @@ proc loadPackageReleaseInfo*(
 
       debug pkg.url.projectName, "nimble explicit versions:", $explicitVersions
       for version in explicitVersions:
-        var vtag = gitops.expandSpecial(repo, vtag = version)
+        let vtag = gitops.expandSpecial(repo, vtag = version, errorReportLevel = Debug)
         if not vtag.commit.isEmpty() and not uniqueCommits.containsOrIncl(vtag.commit):
           discard result.releases.addRelease(nc, pkg, vtag)
 

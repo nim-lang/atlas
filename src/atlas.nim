@@ -11,7 +11,7 @@
 
 import std / [parseopt, files, dirs, strutils, os, options, osproc, tables, sets, json, uri, paths, algorithm, sequtils]
 import basic / [versions, context, osutils, configutils, reporters,
-                nimbleparser, gitops, pkgurls, nimblecontext,
+                nimbleparser, parse_requires, gitops, pkgurls, nimblecontext,
                 compiledpatterns, packageinfos, sattypes, atlasversion,
                 gitprogresspool]
 import depgraphs, nimenv, lockfiles, confighandler, dependencies, pkgsearch
@@ -39,6 +39,7 @@ Commands:
                         search for package that contains the given keywords
   link <path>           link an existing project into the current project
                         to share its dependencies
+    --only              link just the project and resolve its requirements locally
   unlink <package>      remove a linked package and its linked dependencies
     --only              leave child dependencies linked
   tag [major|minor|patch|<semver>|a..z]
@@ -349,16 +350,16 @@ type
   PendingUpdateJob = object
     repoName: string
     repoPath: Path
+    remoteName: string
 
-proc updateProgressJob(repoName: string; repoPath: Path): GitProgressJob =
-  var args = @["fetch", "--all", "--tags", "--progress"]
-  if ShallowClones in context().flags:
-    args.insert("--depth=1", 1)
+proc updateProgressJob(job: PendingUpdateJob): GitProgressJob =
+  let commands = gitops.repoUpdateCommands(job.repoPath, job.remoteName)
   GitProgressJob(
-    label: repoName,
+    label: job.repoName,
     command: "git",
-    args: args,
-    workingDir: $repoPath
+    args: commands[0],
+    followUpArgs: commands[1..^1],
+    workingDir: $job.repoPath
   )
 
 proc afterGraphActions(g: DepGraph; errorsBefore: int) =
@@ -415,7 +416,7 @@ proc installDependencies(nc: var NimbleContext; nimbleFile: Path) =
   if atlasErrors() == errorsBefore:
     notice "atlas:graph", "Wrote nim.cfg!"
 
-proc linkPackage(linkDir, linkedNimble: Path) =
+proc linkPackage(linkDir, linkedNimble: Path; only: bool) =
   ## link a project into the current project
   ##
   ## this will add the linked project's dependencies to the current project's
@@ -425,12 +426,14 @@ proc linkPackage(linkDir, linkedNimble: Path) =
   # Do this before altering the current project's Nimble file. Older Atlas
   # versions did not create this cache, so explain how to upgrade the linked
   # project instead of failing while trying to parse a missing file.
-  let linkedActivationCache = activationCacheFileFor(linkedNimble)
-  if not fileExists($linkedActivationCache):
-    fatal "The linked project has no current activation cache at " &
-      $linkedActivationCache & ". Run `atlas install` in " & $linkDir &
-      " with this version of Atlas, then retry `atlas link`."
-  let lcache = loadActivationCache(linkedNimble)
+  var linkedCache: ActivationCache
+  if not only:
+    let linkedActivationCache = activationCacheFileFor(linkedNimble)
+    if not fileExists($linkedActivationCache):
+      fatal "The linked project has no current activation cache at " &
+        $linkedActivationCache & ". Run `atlas install` in " & $linkDir &
+        " with this version of Atlas, then retry `atlas link`."
+    linkedCache = loadActivationCache(linkedNimble)
 
   let linkUri = toPkgUriRaw(parseUri("link://" & $linkedNimble))
   discard context().nameOverrides.addPattern(linkUri.projectName, $linkUri.url)
@@ -448,22 +451,24 @@ proc linkPackage(linkDir, linkedNimble: Path) =
   writeConfig()
   info "atlas:link", "current project dir:", $project()
 
-  # Load linked project's config to get its deps dir
   info "atlas:link", "linked project dir:", $linkDir
 
-  # Create links for all nimble files and links in the linked project
-  for pkg in lcache.packages:
-    let nimbleFiles = pkg.ondisk.findNimbleFile()
-    if nimbleFiles.len() != 1:
-      error $pkg.url.projectName, "error finding nimble file; got:", $nimbleFiles
-      continue
-    let nimble = nimbleFiles[0]
-    let linkPkgUrl =
-      if pkg.isRoot and pkg.url.url.scheme == "atlas":
-        linkUri
-      else:
-        pkg.url
-    createNimbleLink(linkPkgUrl, nimble, CfgPath(pkg.srcDir))
+  if only:
+    let srcDir = extractRequiresInfo(linkedNimble).srcDir
+    createNimbleLink(linkUri, linkedNimble, CfgPath(linkDir / srcDir))
+  else:
+    for pkg in linkedCache.packages:
+      let nimbleFiles = pkg.ondisk.findNimbleFile()
+      if nimbleFiles.len() != 1:
+        error $pkg.url.projectName, "error finding nimble file; got:", $nimbleFiles
+        continue
+      let nimble = nimbleFiles[0]
+      let linkPkgUrl =
+        if pkg.isRoot and pkg.url.url.scheme == "atlas":
+          linkUri
+        else:
+          pkg.url
+      createNimbleLink(linkPkgUrl, nimble, CfgPath(pkg.srcDir))
 
   installDependencies(nc, nimbleFile)
 
@@ -657,30 +662,34 @@ proc update(filter: string) =
       info repoName, "filter not matched; skipping..."
       continue
 
-    updateJobs.add PendingUpdateJob(repoName: repoName, repoPath: repoPath)
+    let remoteName = gitops.remoteNameFromGitUrl(gitops.getCanonicalUrl(repoPath))
+    updateJobs.add PendingUpdateJob(repoName: repoName, repoPath: repoPath, remoteName: remoteName)
 
   if ParallelClones in context().flags:
     if updateJobs.len > 0:
       notice "atlas:update", "updating packages in parallel:", $updateJobs.len
     let updateResults = runGitProgressJobs(
-      updateJobs.mapIt(updateProgressJob(it.repoName, it.repoPath)),
+      updateJobs.mapIt(updateProgressJob(it)),
       title = "atlas:update",
       workerCount = context().parallelCloneWorkers
     )
 
-    var updatedAny = false
+    var updated = 0
     for i, job in updateJobs:
       let updateResult = updateResults[i]
       if updateResult.exitCode == 0:
-        notice job.repoName, "updated remote refs"
-        updatedAny = true
+        debug job.repoName, "updated remote refs"
+        inc updated
       else:
         var details = updateResult.output.strip()
         if details.len == 0:
           details = "git fetch failed"
         error job.repoName, details
-    if updatedAny:
-      notice project(), "dependency refs updated, run `atlas install` to update"
+    if updated > 0:
+      var summary = "fetched remote refs for " & $updated & " of " & $updateJobs.len & " packages"
+      if UpdateBeforeInstall notin context().flags:
+        summary.add ". Run `atlas install` to apply the updates."
+      notice "atlas:update", summary
     return
 
   var updatedAny = false
@@ -689,7 +698,7 @@ proc update(filter: string) =
     gitops.updateRepo(job.repoPath)
     updatedAny = true
   
-  if updatedAny:
+  if updatedAny and UpdateBeforeInstall notin context().flags:
     notice project(), "dependency refs updated, run `atlas install` to update"
 
 proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[string];
@@ -748,7 +757,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
       of "showgraph": context().flags.incl ShowGraph
       of "tree": context().flags.incl TreeView
       of "update", "u": context().flags.incl UpdateBeforeInstall
-      of "only": context().flags.incl UnlinkOnly
+      of "only": context().flags.incl LinkOnly
       of "ignoreurls": context().flags.incl IgnoreGitRemoteUrls
       of "keepworkspace": context().flags.incl KeepWorkspace
       of "autoenv": context().flags.incl AutoEnv
@@ -826,10 +835,10 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
   if action notin ["tag", "search", "list"]:
     createDir(depsDir())
     if KeepFeatures in context().flags:
-      for feature in parseNimCfgFeatures(CfgPath project()):
-        context().features.incl feature
+      context().keptFeatures = parseNimCfgFeatures(CfgPath project()).toHashSet
 
 proc atlasRun*(params: seq[string]) =
+  resetAtlasMessageHistory()
   var action = ""
   var args: seq[string] = @[]
   var envOptions: EnvOptions
@@ -847,8 +856,8 @@ proc atlasRun*(params: seq[string]) =
 
   if UpdateBeforeInstall in context().flags and action != "install":
     fatal "--update option is only valid with `install`"
-  if UnlinkOnly in context().flags and action != "unlink":
-    fatal "--only option is only valid with `unlink`"
+  if LinkOnly in context().flags and action notin ["link", "unlink"]:
+    fatal "--only option is only valid with `link` and `unlink`"
   if ({BinaryNimEnv, SourceNimEnv, GitHubPath} * context().flags != {} or
       envOptions.gitRef.len > 0 or envOptions.gitUrl.len > 0) and action != "env":
     fatal "--binary, --source, --git-ref, --git-url, and --github-path " &
@@ -934,11 +943,11 @@ proc atlasRun*(params: seq[string]) =
       fatal "cannot link to directory that contains multiple nimble files: " & $linkDir
       quit(2)
 
-    linkPackage(linkDir, linkedNimbles[0])
+    linkPackage(linkDir, linkedNimbles[0], LinkOnly in context().flags)
 
   of "unlink":
     singleArg()
-    unlinkPackage(args[0], UnlinkOnly in context().flags)
+    unlinkPackage(args[0], LinkOnly in context().flags)
 
   of "pin":
     optSingleArg($LockFileName)
