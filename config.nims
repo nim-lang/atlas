@@ -135,8 +135,11 @@ task testReposSetup, "Setup atlas-tests from a cached zip":
     mvDir("atlas-tests", "atlas-tests-old-" & actualver)
   echo "Unzipping Test Repos"
   when defined(windows):
+    # Windows PowerShell can inherit PowerShell 7's incompatible archive module.
     exec "powershell -NoProfile -NonInteractive -Command \"" &
-      "Expand-Archive -LiteralPath '" & file & "' -DestinationPath '.' -Force -ErrorAction Stop\""
+      "$ErrorActionPreference = 'Stop'; " &
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem; " &
+      "[System.IO.Compression.ZipFile]::ExtractToDirectory('" & file & "', '.')\""
   else:
     exec(fmt"unzip -o {file}")
 
