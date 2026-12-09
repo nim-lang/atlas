@@ -19,7 +19,12 @@ proc processRequirement(nc: var NimbleContext;
                         req: string;
                         feature: string;
                         result: var NimbleRelease) =
-    let (name, reqsByFeatures, verIdx) = extractRequirementName(req)
+    let (name, reqsByFeatures, _) = extractRequirementName(req)
+    let requirement = removeRequirementFeatures(req).strip()
+    let (_, _, verIdx) = extractRequirementName(requirement)
+    if usesLegacyRequirementFeatureSyntax(req):
+      warn nimbleFile, "deprecated dependency feature syntax:", req,
+        "; use", requirementWithFeaturesAtEnd(req)
 
     var url: PkgUrl
     try:
@@ -32,7 +37,7 @@ proc processRequirement(nc: var NimbleContext;
       url = toPkgUriRaw(parseUri("error://" & name))
 
     var err = false
-    let query = parseVersionInterval(req, verIdx, err) # update err
+    let query = parseVersionInterval(requirement, verIdx, err) # update err
     if err:
       if result.status != HasBrokenDep:
         warn nimbleFile, "broken nimble file: " & name
@@ -99,7 +104,7 @@ proc hasNimbleRequirement*(nimbleFile: Path; url: PkgUrl): bool =
     url.requiresName().toLowerAscii()
   ]
 
-  for req in extractRequiresInfo(nimbleFile).requires:
+  proc matchesRequirement(req: string): bool =
     let (name, _, _) = extractRequirementName(req)
     if name.toLowerAscii() in names:
       return true
@@ -108,6 +113,57 @@ proc hasNimbleRequirement*(nimbleFile: Path; url: PkgUrl): bool =
       if reqUrl.shortName().toLowerAscii() == url.shortName().toLowerAscii() or
           reqUrl.projectName().toLowerAscii() == url.projectName().toLowerAscii():
         return true
+
+  let nimbleInfo = extractRequiresInfo(nimbleFile)
+  for req in nimbleInfo.requires:
+    if matchesRequirement(req):
+      return true
+  for _, reqs in nimbleInfo.features:
+    for req in reqs:
+      if matchesRequirement(req):
+        return true
+
+proc removeNimbleRequirement*(nimbleFile: Path; url: PkgUrl): bool =
+  ## Removes a top-level, single-requirement line previously added by Atlas.
+  ## Feature requirements and grouped requirements are left untouched.
+  doAssert nimbleFile.string.fileExists()
+
+  let names = [
+    url.shortName().toLowerAscii(),
+    url.projectName().toLowerAscii(),
+    url.fullName().toLowerAscii(),
+    url.requiresName().toLowerAscii()
+  ]
+
+  proc matchesRequirement(req: string): bool =
+    let (name, _, _) = extractRequirementName(req)
+    if name.toLowerAscii() in names:
+      return true
+    if name.isUrl():
+      let reqUrl = createUrlSkipPatterns(name)
+      return reqUrl.shortName().toLowerAscii() == url.shortName().toLowerAscii() or
+        reqUrl.projectName().toLowerAscii() == url.projectName().toLowerAscii()
+
+  let content = readFile($nimbleFile)
+  var lines: seq[string]
+  for line in content.splitLines():
+    let stripped = line.strip()
+    var remove = false
+    if line == stripped and stripped.startsWith("requires "):
+      let req = stripped["requires ".len .. ^1].strip()
+      if req.len >= 2 and req[0] == '"' and req[^1] == '"':
+        remove = matchesRequirement(req[1 .. ^2])
+    if remove:
+      result = true
+    else:
+      lines.add(line)
+
+  if result:
+    var updated = lines.join("\n")
+    if content.len > 0 and content[^1] == '\n' and
+        (updated.len == 0 or updated[^1] != '\n'):
+      updated.add "\n"
+    writeFile($nimbleFile, updated)
 
 proc patchNimbleFile*(nc: var NimbleContext;
                       nimbleFile: Path, name: string) =

@@ -8,7 +8,7 @@
 
 ## Configuration handling.
 
-import std / [algorithm, strutils, os, streams, json, tables, jsonutils, uri, sequtils]
+import std / [algorithm, strutils, os, paths, streams, json, tables, jsonutils, uri, sequtils]
 import basic/[versions, nimblecontext, deptypesjson, context, reporters, compiledpatterns, parse_requires, deptypes, pkgurls]
 
 proc readPluginsDir(dir: Path) =
@@ -25,6 +25,7 @@ type
     plugins*: string
     resolver*: string
     graph*: JsonNode
+    nimEnvs*: Table[string, NimEnvConfig]
 
   ActivatedPackage* = object
     url*: PkgUrl
@@ -52,11 +53,14 @@ proc writeDefaultConfigFile*() =
     nameOverrides: initTable[string, string](),
     urlOverrides: initTable[string, string](),
     pkgOverrides: initTable[string, string](),
+    nimEnvs: initTable[string, NimEnvConfig](),
     resolver: $SemVer,
     graph: newJNull()
   )
   let configFile = getProjectConfig()
-  writeFile($configFile, pretty %*config)
+  let json = %*config
+  json.delete("nimEnvs")
+  writeFile($configFile, pretty json)
 
 proc readConfigFile*(configFile: Path): JsonConfig =
   var f = newFileStream($configFile, fmRead)
@@ -77,6 +81,8 @@ proc readAtlasContext*(ctx: var AtlasContext, projectDir: Path) =
   let m = readConfigFile(configFile)
 
   ctx.projectDir = projectDir
+  ctx.nimEnvs =
+    if m.nimEnvs.len > 0: m.nimEnvs else: initTable[string, NimEnvConfig]()
 
   if m.deps.len > 0:
     ctx.depsDir = m.deps.Path.expandTilde()
@@ -120,11 +126,14 @@ proc writeConfig*() =
     pkgOverrides: context().pkgOverrides.pairs().toSeq().mapIt((it[0], $it[1])).toTable(),
     plugins: $context().pluginsFile,
     resolver: $context().defaultAlgo,
-    graph: newJNull()
+    graph: newJNull(),
+    nimEnvs: context().nimEnvs
   )
 
   let jcfg = toJson(config)
   doAssert not jcfg.isNil()
+  if context().nimEnvs.len == 0:
+    jcfg.delete("nimEnvs")
   let configFile = getProjectConfig()
   debug "atlas", "writing config file: ", $configFile
   writeFile($configFile, pretty(jcfg))
@@ -144,6 +153,18 @@ proc removeDepGraphCache*() =
     if fileExists($configFile):
       removeFile($configFile)
 
+proc portableOndisk*(path: Path): Path =
+  ## Stores `ondisk` paths that live inside the workspace relative to the
+  ## workspace directory, so that `atlas.active.json` keeps working when the
+  ## workspace is moved or shared between machines (#113). Paths outside the
+  ## workspace (e.g. from `atlas link`) are kept as they are.
+  let ws = project().absolutePath
+  if path.string.len > 0 and path.isAbsolute and path.isRelativeTo(ws):
+    # forward slashes so the cache file reads the same on every OS
+    result = Path(path.relativePath(ws, '/').string)
+  else:
+    result = path
+
 proc toJsonHook*(pkg: ActivatedPackage, opt: ToJsonOptions): JsonNode =
   result = newJObject()
   result["url"] = toJson(pkg.url, opt)
@@ -158,7 +179,7 @@ proc toJsonHook*(pkg: ActivatedPackage, opt: ToJsonOptions): JsonNode =
     result["license"] = toJson(pkg.license, opt)
   result["commit"] = toJson(pkg.commit, opt)
   result["features"] = toJson(pkg.features, opt)
-  result["ondisk"] = toJson(pkg.ondisk, opt)
+  result["ondisk"] = toJson(portableOndisk(pkg.ondisk), opt)
   result["srcDir"] = toJson(pkg.srcDir, opt)
   if pkg.bin.len > 0:
     result["bin"] = toJson(pkg.bin, opt)
@@ -180,12 +201,16 @@ proc toActivationCache*(g: DepGraph): ActivationCache =
       continue
 
     let rel = pkg.activeNimbleRelease()
+    let fallbackName =
+      if pkg.name.len > 0: pkg.name
+      elif pkg.isRoot: pkg.url.projectName
+      else: pkg.url.shortName
     var features = pkg.activeFeatures
     features.sort()
 
     result.packages.add ActivatedPackage(
       url: pkg.url,
-      name: if rel.isNil: "" else: rel.name,
+      name: featurePackageName(if rel.isNil: "" else: rel.name, fallbackName),
       version: repr(pkg.activeVersion.vtag),
       author: if rel.isNil: "" else: rel.author,
       description: if rel.isNil: "" else: rel.description,
@@ -205,21 +230,42 @@ proc toActivationCache*(g: DepGraph): ActivationCache =
     cmp($a.url, $b.url)
   )
 
-proc writeActivationCache*(g: DepGraph) =
+proc writeActivationCache*(cache: ActivationCache) =
   let configFile = activationCacheFile()
   createDir($configFile.parentDir())
   debug "atlas", "writing activation cache to: ", $configFile
-  let jn = toJson(toActivationCache(g), ToJsonOptions(enumMode: joptEnumString))
+  let jn = toJson(cache, ToJsonOptions(enumMode: joptEnumString))
   writeFile($configFile, pretty(jn))
 
-proc loadActivationCache*(nimbleFile: Path): ActivationCache =
-  doAssert nimbleFile.isAbsolute() and endsWith($nimbleFile, ".nimble") and fileExists($nimbleFile)
+proc writeActivationCache*(g: DepGraph) =
+  writeActivationCache(toActivationCache(g))
+
+proc activationCacheFileFor*(nimbleFile: Path): Path =
+  ## Returns the activation-cache path configured for a project Nimble file.
+  doAssert nimbleFile.isAbsolute() and endsWith($nimbleFile, ".nimble") and
+    fileExists($nimbleFile)
   let projectDir = nimbleFile.parentDir()
   var ctx = AtlasContext(projectDir: projectDir)
   readAtlasContext(ctx, projectDir)
-  let configFile = activationCacheFile(ctx)
+  result = activationCacheFile(ctx)
+
+proc loadActivationCache*(nimbleFile: Path): ActivationCache =
+  ## Loads the dependency activation cache created by `atlas install`.
+  let projectDir = nimbleFile.parentDir()
+  let configFile = activationCacheFileFor(nimbleFile)
+  if not fileExists($configFile):
+    fatal "No current activation cache at " & $configFile & ". Run `atlas install` in " &
+      $projectDir & " with this version of Atlas, then retry."
   debug "atlas", "reading activation cache from: ", $configFile
   result.fromJson(parseFile($configFile), Joptions(allowMissingKeys: true, allowExtraKeys: true))
+  # `ondisk` paths pointing inside the workspace are stored relative to the
+  # workspace directory (#113); resolve them for consumers. Absolute paths
+  # (old caches, or packages outside the workspace from `atlas link`) are
+  # kept as they are.
+  let ws = projectDir.absolutePath.Path
+  for p in mitems(result.packages):
+    if p.ondisk.string.len > 0 and not p.ondisk.isAbsolute:
+      p.ondisk = ws / p.ondisk
 
 proc loadDepGraph*(nc: var NimbleContext, nimbleFile: Path): DepGraph =
   doAssert nimbleFile.isAbsolute() and endsWith($nimbleFile, ".nimble") and fileExists($nimbleFile)

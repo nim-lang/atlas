@@ -292,6 +292,18 @@ suite "urls and naming":
     echo "LINKPATH: ", upkg.toLinkPath()
     check upkg.toLinkPath().fileExists()
 
+  test "package name resolves URL-named link file":
+    let upkg = nc.createUrl("https://github.com/status-im/nim-chronicles")
+    let nimbleFile = ws / Path"remote-deps" / Path"foobar" / Path"foobar.nimble"
+    let linkFile = upkg.toLinkPath()
+    defer: removeFile(linkFile)
+
+    createNimbleLink(upkg, nimbleFile, CfgPath(nimbleFile.parentDir()))
+
+    check linkFile == ws / Path"deps" / Path"nim-chronicles.nimble-link"
+    check not fileExists(ws / Path"deps" / Path"chronicles.nimble-link")
+    check upkg.toDirectoryPath("chronicles") == nimbleFile.parentDir()
+
   test "print names":
     let upkg = nc.createUrl("https://github.com/disruptek/balls.git")
     echo "\nNimbleContext:urlToNames: "
@@ -463,6 +475,14 @@ suite "versions":
 
     check extractRequirementName("mypackage[feature1]") == ("mypackage", @["feature1"], 19)
 
+    check extractRequirementName("mypackage >= 1.0[feature1]") ==
+      ("mypackage", @["feature1"], 9)
+    check extractRequirementName("mypackage >= 1.0 [feature1] ") ==
+      ("mypackage", @["feature1"], 9)
+    check extractRequirementName("mypackage >= 1.0 [feature1, feature2]") ==
+      ("mypackage", @["feature1", "feature2"], 9)
+    check extractRequirementName("mypackage >= 1.0 [feature1,feature2]") ==
+      ("mypackage", @["feature1", "feature2"], 9)
     check extractRequirementName("mypackage[feature1, feature2]") == ("mypackage", @["feature1", "feature2"], 29)
     check extractRequirementName("mypackage[feature1, feature2] >= 1.0") == ("mypackage", @["feature1", "feature2"], 29)
     check extractRequirementName("mypackage[feature1, feature2] <= 2.0") == ("mypackage", @["feature1", "feature2"], 29)
@@ -497,6 +517,19 @@ suite "versions":
 
     let v4 = VersionTag(v: Version"#head", c: initCommitHash("", FromGitTag))
     check v4 == v3
+
+    let v5 = VersionTag(v: Version("#" & c1.h), c: c1)
+    check $v5 == "#24870f48@24870f48"
+    check repr(v5) ==
+      "#24870f48c40da2146ce12ff1e675e6e7b9748355@" &
+      "24870f48c40da2146ce12ff1e675e6e7b9748355"
+
+  test "commit distance uses SemVer build metadata":
+    check $Version"1.2.3".withCommitDistance(5) == "1.2.3+5"
+    check $Version"1.2.3-beta.1".withCommitDistance(5) == "1.2.3-beta.1+5"
+    check $Version"1.2.3+linux".withCommitDistance(5) == "1.2.3+linux.5"
+    check $Version"1.2.3".withCommitDistance(0) == "1.2.3"
+    check Version"1.2.3+5" == Version"1.2.3"
 
 
 import basic/[versions]
@@ -581,13 +614,14 @@ suite "version interval matches":
     check interval.isSpecial == true
     check interval.matches(v"1.0.0") == false
   
-  test "special version with and without hash":
+  test "special version requires a hash prefix":
     let specialInterval = p"#branch"
     check specialInterval.matches(v"#branch") == true
     # check specialInterval.matches(v"branch") == true  # According to the matching logic
     
-    let noHashInterval = p"branch"
-    check noHashInterval.matches(v"#branch") == true  # According to the matching logic
+    var err = false
+    discard parseVersionInterval("branch", 0, err)
+    check err
   
   test "commit hash matching":
     # Create version tags for testing

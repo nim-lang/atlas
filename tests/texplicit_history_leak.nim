@@ -43,6 +43,102 @@ suite "historical explicit transitive pins":
     context().depsDir = Path "deps"
     setAtlasErrorsColor(fgMagenta)
 
+  test "head uses the Nimble version and commit distance":
+    let ws = "tests/ws_explicit_history_leak"
+    removeDir(ws)
+    createDir(ws)
+
+    withDir ws:
+      project(paths.getCurrentDir())
+      context().flags = {KeepWorkspace, ListVersions}
+      context().defaultAlgo = SemVer
+      discard context().nameOverrides.addPattern("$+", "file://./buildGraph/$#")
+
+      createDir("buildGraph/headdep")
+      var headCommit = ""
+      withDir "buildGraph/headdep":
+        writePackage("headdep", "1.2.3")
+        initGitRepo()
+        commitAll("version bump")
+
+        for i in 1..5:
+          writeFile("headdep.nim", "discard \"" & $i & "\"\n")
+          commitAll("source change " & $i)
+        headCommit = gitHead()
+
+      writeFile("ws_explicit_history_leak.nimble", [
+        "version = \"0.1.0\"",
+        "requires \"headdep#head\"",
+        ""
+      ].join("\n"))
+
+      var nc = createNimbleContext()
+      var graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      let headdepUrl = nc.createUrl("headdep")
+
+      check headdepUrl in graph.pkgs
+      if headdepUrl in graph.pkgs:
+        let headdep = graph.pkgs[headdepUrl]
+        check headdep.active
+        if headdep.active:
+          check $headdep.activeVersion ==
+            "1.2.3+5@" & headCommit[0..7] & "^"
+
+        var versionsAtHead = 0
+        for version in headdep.versions.keys:
+          check not version.version.isHead()
+          if version.commit.h == headCommit:
+            inc versionsAtHead
+        check versionsAtHead == 1
+
+  test "head reuses a regular release at the same commit":
+    let ws = "tests/ws_explicit_history_leak"
+    removeDir(ws)
+    createDir(ws)
+
+    withDir ws:
+      project(paths.getCurrentDir())
+      context().flags = {KeepWorkspace, ListVersions, NimbleCommitsMax}
+      context().defaultAlgo = SemVer
+      discard context().nameOverrides.addPattern("$+", "file://./buildGraph/$#")
+
+      createDir("buildGraph/headdep")
+      var headCommit = ""
+      withDir "buildGraph/headdep":
+        writePackage("headdep", "1.2.3")
+        initGitRepo()
+        commitAll("version bump")
+
+        for i in 1..4:
+          writeFile("headdep.nim", "discard \"" & $i & "\"\n")
+          commitAll("source change " & $i)
+        writeFile("headdep.nimble", [
+          "version = \"1.2.3\"",
+          "description = \"metadata update\"",
+          ""
+        ].join("\n"))
+        commitAll("nimble metadata")
+        headCommit = gitHead()
+
+      writeFile("ws_explicit_history_leak.nimble", [
+        "version = \"0.1.0\"",
+        "requires \"headdep#head\"",
+        ""
+      ].join("\n"))
+
+      var nc = createNimbleContext()
+      var graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      let headdepUrl = nc.createUrl("headdep")
+
+      check headdepUrl in graph.pkgs
+      if headdepUrl in graph.pkgs:
+        let headdep = graph.pkgs[headdepUrl]
+        check headdep.active
+        check headdep.versions.len == 1
+        if headdep.active:
+          check $headdep.activeVersion ==
+            "1.2.3+5@" & headCommit[0..7] & "^"
+
   test "root explicit commit selects pinned release over newer semver releases":
     let ws = "tests/ws_explicit_history_leak"
     removeDir(ws)
@@ -88,11 +184,72 @@ suite "historical explicit transitive pins":
       check widgetUrl in graph.pkgs
 
       if widgetUrl in graph.pkgs:
-        check graph.pkgs[widgetUrl].active
-        if graph.pkgs[widgetUrl].active:
-          check $graph.pkgs[widgetUrl].activeVersion.version == "1.0.0"
-          check graph.pkgs[widgetUrl].activeVersion.commit.h == pinnedCommit
-          check graph.pkgs[widgetUrl].activeVersion.commit.h != newerCommit
+        let widget = graph.pkgs[widgetUrl]
+        check widget.active
+        if widget.active:
+          check $widget.activeVersion == "1.0.0@" & pinnedCommit[0..7]
+          check widget.activeVersion.vtag.isPinned
+          check not widget.activeVersion.vtag.isTip
+          check widget.activeVersion.commit.h == pinnedCommit
+          check widget.activeVersion.commit.h != newerCommit
+          check formatVersionSelection(widget, widget.activeVersion) ==
+            "(widget, 1.0.0@" & pinnedCommit[0..7] & ") [pinned]"
+
+          var commitAliases = 0
+          for version in widget.versions.keys:
+            if version.commit.h == pinnedCommit and version.version.isCommit():
+              inc commitAliases
+          check commitAliases == 0
+
+  test "root explicit commit reports nearest version distance":
+    let ws = "tests/ws_explicit_history_leak"
+    removeDir(ws)
+    createDir(ws)
+
+    withDir ws:
+      project(paths.getCurrentDir())
+      context().flags = {KeepWorkspace, ListVersions}
+      context().defaultAlgo = SemVer
+      discard context().nameOverrides.addPattern("$+", "file://./buildGraph/$#")
+
+      createDir("buildGraph")
+
+      var pinnedCommit = ""
+
+      withDir "buildGraph":
+        createDir("widget")
+        withDir "widget":
+          writePackage("widget", "1.2.3")
+          initGitRepo()
+          commitAll("widget-version")
+
+          for i in 1..5:
+            writeFile("widget.nim", "discard " & $i & "\n")
+            commitAll("widget-source-" & $i)
+          pinnedCommit = gitHead()
+
+          writePackage("widget", "2.0.0")
+          commitAll("widget-newer")
+
+      writeFile("ws_explicit_history_leak.nimble", [
+        "version = \"0.1.0\"",
+        "requires \"widget#" & pinnedCommit[0..7] & "\"",
+        ""
+      ].join("\n"))
+
+      var nc = createNimbleContext()
+      var graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      let widgetUrl = nc.createUrl("widget")
+
+      check widgetUrl in graph.pkgs
+      if widgetUrl in graph.pkgs:
+        let widget = graph.pkgs[widgetUrl]
+        check widget.active
+        if widget.active:
+          check $widget.activeVersion == "1.2.3+5@" & pinnedCommit[0..7]
+          check widget.activeVersion.vtag.isPinned
+          check formatVersionSelection(widget, widget.activeVersion) ==
+            "(widget, 1.2.3+5@" & pinnedCommit[0..7] & ") [pinned]"
 
   test "old explicit transitive pin from historical release does not leak into selected explicit commit":
     let ws = "tests/ws_explicit_history_leak"
@@ -417,3 +574,65 @@ suite "historical explicit transitive pins":
           check graph2.pkgs[upstreamUrl2].ondisk == upstream.ondisk
           check graph2.pkgs[forkUrl2].ondisk == fork.ondisk
           check gitops.getCanonicalUrl(graph2.pkgs[forkUrl2].ondisk) == forkUrlString
+
+  test "forge URL uses Nimble name for checkout and feature define":
+    let ws = "tests/ws_explicit_history_leak"
+    removeDir(ws)
+    createDir(ws)
+
+    withDir ws:
+      project(paths.getCurrentDir())
+      context().flags = {KeepWorkspace, ListVersions, NoExec}
+      context().defaultAlgo = SemVer
+
+      createDir("remotes/elcritch/nim-markdown")
+      withDir "remotes/elcritch/nim-markdown":
+        writeFile("markdown.nimble", [
+          "version = \"1.0.0\"",
+          "feature \"regex\":",
+          "  discard",
+          ""
+        ].join("\n"))
+        writeFile("markdown.nim", "discard\n")
+        initGitRepo()
+        commitAll("markdown")
+        exec("git branch devel")
+
+      let remotesUrl = "file://" & $(Path("remotes").absolutePath()) & "/"
+      putEnv("GIT_CONFIG_COUNT", "1")
+      putEnv("GIT_CONFIG_KEY_0", "url." & remotesUrl & ".insteadOf")
+      putEnv("GIT_CONFIG_VALUE_0", "https://github.com/")
+
+      writeFile("ws_explicit_history_leak.nimble", [
+        "version = \"0.1.0\"",
+        "requires \"gh:elcritch/nim-markdown#devel[regex]\"",
+        ""
+      ].join("\n"))
+
+      var nc = createUnfilledNimbleContext()
+      var graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      let markdownUrl = nc.createUrl("gh:elcritch/nim-markdown")
+      let (_, features) = graph.activateGraph()
+
+      check markdownUrl in graph.pkgs
+      check dirExists("deps/markdown")
+      check not dirExists("deps/nim-markdown")
+      check "features.markdown.regex" in features
+      check "features.nim-markdown.regex" notin features
+      if markdownUrl in graph.pkgs:
+        check graph.pkgs[markdownUrl].name == "markdown"
+        check graph.pkgs[markdownUrl].ondisk == Path("deps/markdown").absolutePath()
+
+      if dirExists("deps/markdown"):
+        moveDir("deps/markdown", "deps/nim-markdown")
+
+      var nc2 = createUnfilledNimbleContext()
+      var graph2 = loadWorkspace(project(), nc2, AllReleases, DoClone, doSolve = true)
+      let markdownUrl2 = nc2.createUrl("gh:elcritch/nim-markdown")
+      let (_, features2) = graph2.activateGraph()
+
+      check markdownUrl2 in graph2.pkgs
+      check dirExists("deps/markdown")
+      check not dirExists("deps/nim-markdown")
+      check "features.markdown.regex" in features2
+      check "features.nim-markdown.regex" notin features2

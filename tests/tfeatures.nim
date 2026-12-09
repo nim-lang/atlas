@@ -1,6 +1,6 @@
 # Small program that runs the test cases
 
-import std / [strutils, os, uri, jsonutils, json, tables, sequtils, sets, unittest]
+import std / [strutils, os, uri, jsonutils, json, tables, sequtils, sets, tempfiles, unittest]
 import std/terminal
 
 import basic/[sattypes, context, reporters, pkgurls, compiledpatterns, versions]
@@ -193,7 +193,7 @@ suite "test global features":
         context().flags = {ListVersions}
         context().defaultAlgo = SemVer
         context().flags.incl DumpFormular
-        context().features.incl "feature.proj_a.testing"
+        context().features.incl "features.proj_a.testing"
 
         expectedVersionWithGitTags()
         var nc = createNimbleContext()
@@ -283,8 +283,9 @@ suite "test global features":
 
         withDir "deps" / "proj_a":
           writeFile("proj_a.nimble", dedent"""
+          name = "declared_proj_a"
           requires "proj_b >= 1.1.0"
-          feature "testing":
+          feature "Test_Ing":
             requires "$1 >= 1.0.0"
           """ % [toWindowsFileUrl("file://" & $featureDepPath)])
           exec "git add proj_a.nimble"
@@ -301,7 +302,10 @@ suite "test global features":
         ])
 
         check dirExists("deps" / "proj_feature_dep")
-        check "deps/proj_feature_dep" in readFile("nim.cfg")
+        let nimCfg = readFile("nim.cfg")
+        check "deps/proj_feature_dep" in nimCfg
+        check "features.declared_proj_a.Test_Ing" in nimCfg
+        check "feature.declared_proj_a.Test_Ing" in nimCfg
         check fileExists("deps" / ".cache" / "atlas.active.json")
         check not fileExists("deps" / "atlas.cache.json")
 
@@ -379,76 +383,66 @@ suite "test global features":
         check dirExists("deps" / "proj_feature_dep")
         let nimCfg = readFile("nim.cfg")
         check "deps/proj_feature_dep" in nimCfg
-        check "feature.proj_a.testing" in nimCfg
-        check "feature.proj_a.marker" in nimCfg
+        check "features.proj_a.testing" in nimCfg
+        check "features.proj_a.marker" in nimCfg
 
-  test "atlasRun install activates package feature deps from --allFeatures":
-      setAtlasVerbosity(Error)
-      withDir "tests/ws_features_global":
-        removeDir("deps")
-        removeDir("proj_feature_dep")
-        let rootNimble = "ws_features_global.nimble"
-        let originalRootNimble = readFile(rootNimble)
-        defer:
-          writeFile(rootNimble, originalRootNimble)
-        writeFile(rootNimble, "requires \"proj_a\"\n")
+  test "atlasRun install scopes --allFeatures to the root package":
+    setAtlasVerbosity(Error)
+    let workspace = createTempDir("atlas-all-features-", "")
+    defer: removeDir(workspace)
+    let root = workspace / "root"
 
-        setContext(AtlasContext())
-        context().nameOverrides = Patterns()
-        context().urlOverrides = Patterns()
-        context().proxy = parseUri "http://localhost:4242"
-        context().flags = {DumbProxy}
-        context().depsDir = Path "deps"
-        context().defaultAlgo = SemVer
-        project(paths.getCurrentDir())
-
-        expectedVersionWithGitTags()
-        var nc = createNimbleContext()
-        nc.put("proj_a", toPkgUriRaw(parseUri "https://example.com/buildGraph/proj_a"))
-        nc.put("proj_b", toPkgUriRaw(parseUri "https://example.com/buildGraph/proj_b"))
-        nc.put("proj_c", toPkgUriRaw(parseUri "https://example.com/buildGraph/proj_c"))
-        nc.put("proj_d", toPkgUriRaw(parseUri "https://example.com/buildGraph/proj_d"))
-
-        let dir = paths.getCurrentDir().absolutePath
-        discard dir.loadWorkspace(nc, AllReleases, onClone=DoClone, doSolve=false)
-
-        let featureDepPath = (paths.getCurrentDir() / Path"proj_feature_dep").absolutePath
-        createDir($featureDepPath)
-        withDir $featureDepPath:
-          writeFile("proj_feature_dep.nimble", dedent"""
-          version "1.0.0"
-          """)
-          exec "git init"
-          exec "git add proj_feature_dep.nimble"
-          exec "git commit -m \"feat: add proj_feature_dep.nimble\""
-          exec "git tag v1.0.0"
-
-        withDir "deps" / "proj_a":
-          writeFile("proj_a.nimble", dedent"""
-          requires "proj_b >= 1.1.0"
-          feature "testing":
-            requires "$1 >= 1.0.0"
+    for (name, contents) in [
+        ("root_extra", "version = \"1.0.0\"\n"),
+        ("dep_extra", "version = \"1.0.0\"\n"),
+        ("dependency", dedent"""
+          version = "1.0.0"
           feature "marker":
             discard
-          """ % [toWindowsFileUrl("file://" & $featureDepPath)])
-          exec "git add proj_a.nimble"
-          exec "git commit -m \"feat: add proj_a feature deps for --allFeatures test\""
-          exec "git tag v1.2.0"
+          feature "testing":
+            requires "file://./repos/dep_extra >= 1.0.0"
+          """)]:
+      let repo = root / "repos" / name
+      createDir(repo)
+      withDir repo:
+        writeFile(name & ".nimble", contents)
+        exec "git init -q"
+        exec "git add ."
+        exec "git commit -qm initial"
+        exec "git tag v1.0.0"
 
-        setContext(AtlasContext())
-        atlasRun(@[
-          "--deps=deps",
-          "--proxy=http://localhost:4242/",
-          "--dumbproxy",
-          "--allFeatures",
-          "install"
-        ])
+    createDir(root / "deps" / ".cache")
+    withDir root:
+      writeFile("deps" / ".cache" / "packages.json", "[]\n")
+      # Windows temp paths can contain '~', a Nimble version operator.
+      writeFile("root.nimble", dedent"""
+        requires "file://./repos/dependency >= 1.0.0[marker]"
+        feature "testing":
+          requires "file://./repos/root_extra >= 1.0.0"
+        feature "empty":
+          discard
+        """)
 
-        check dirExists("deps" / "proj_feature_dep")
-        let nimCfg = readFile("nim.cfg")
-        check "deps/proj_feature_dep" in nimCfg
-        check "feature.proj_a.testing" in nimCfg
-        check "feature.proj_a.marker" in nimCfg
+      setContext(AtlasContext())
+      atlasRun(@["install", "--allFeatures", "--noexec"])
+      require atlasErrors() == 0
+
+      let nimCfg = readFile("nim.cfg")
+      check "features.root.testing" in nimCfg
+      check "features.root.empty" in nimCfg
+      check "deps/root_extra" in nimCfg
+      check "features.dependency.marker" in nimCfg
+      check "features.dependency.testing" notin nimCfg
+      check not dirExists("deps" / "dep_extra")
+
+      setContext(AtlasContext())
+      atlasRun(@["install", "--allFeatures", "--feature=dependency.testing", "--noexec"])
+      require atlasErrors() == 0
+
+      let explicitCfg = readFile("nim.cfg")
+      check "features.root.testing" in explicitCfg
+      check "features.dependency.testing" in explicitCfg
+      check "deps/dep_extra" in explicitCfg
 
   test "requires dependency feature activates empty feature declaration":
       setAtlasVerbosity(Error)
@@ -510,18 +504,20 @@ suite "test global features":
         check graph.pkgs[nc2.createUrl("proj_a")].activeFeatures == @["marker"]
 
         let (_, features) = graph.activateGraph()
-        check "feature.proj_a.marker" in features
+        check "features.proj_a.marker" in features
 
   test "parse features from nim.cfg":
       withDir "tests/ws_features_global":
         writeFile("nim.cfg", dedent"""
-        --define:"feature.proj_a.testing"
-        -d:feature.proj_b.extra
+        --define:"features.proj_a.testing"
+        -d:features.proj_b.extra
+        --define:"feature.proj_c.legacy"
         --define:"not_a_feature"
         """)
 
         check parseNimCfgFeatures(CfgPath paths.getCurrentDir()).toHashSet ==
-          ["feature.proj_a.testing", "feature.proj_b.extra"].toHashSet
+          ["features.proj_a.testing", "features.proj_b.extra",
+           "features.proj_c.legacy"].toHashSet
 
   test "atlasRun install keeps features from nim.cfg with -k":
       setAtlasVerbosity(Error)
@@ -570,7 +566,7 @@ suite "test global features":
           exec "git tag v1.2.0"
 
         writeFile("nim.cfg", dedent"""
-        --define:"feature.proj_a.testing"
+        --define:"features.proj_a.testing"
         """)
 
         setContext(AtlasContext())
@@ -640,8 +636,8 @@ suite "test global features":
         context().flags = {DumbProxy, ListVersions}
         context().depsDir = Path "deps"
         context().defaultAlgo = SemVer
-        context().features.incl "feature.proj_a.testing"
-        context().features.incl "feature.proj_a.broken"
+        context().features.incl "features.proj_a.testing"
+        context().features.incl "features.proj_a.broken"
         project(paths.getCurrentDir())
 
         var nc2 = createNimbleContext()
@@ -716,6 +712,32 @@ suite "test global features":
       """)
       check runInstallWithFeature("siwin") > 0
 
+      # 4) Root dev and patch features activate without CLI flags and use the
+      # declared package name in compiler defines.
+      if dirExists("deps"):
+        removeDir("deps")
+      writeFile(rootNimble, dedent"""
+      name = "declared_root"
+      dev:
+        requires "proj_a >= 1.1.0"
+      feature "patch":
+        requires "proj_a >= 1.1.0"
+      """)
+      resetFeatureTestContext()
+      let errorsBefore = atlasErrors()
+      atlasRun(@[
+        "--deps=deps",
+        "--proxy=http://localhost:4242/",
+        "--dumbproxy",
+        "install"
+      ])
+      check atlasErrors() == errorsBefore
+      check dirExists("deps" / "proj_a")
+      let nimCfg = readFile("nim.cfg")
+      for feature in ["dev", "patch"]:
+        check "features.declared_root." & feature in nimCfg
+        check "feature.declared_root." & feature in nimCfg
+
   test "unsat root dependency should not trigger lazy historical retry":
     ## Expected behavior:
     ## - root unsat for a non-lazy requirement should error immediately
@@ -752,10 +774,12 @@ suite "test global features":
 
       let dir = paths.getCurrentDir().absolutePath
       let errorsBefore = atlasErrors()
+      let warningsBefore = atlasReporter.warnings
       let graph = dir.loadWorkspace(nc, AllReleases, onClone=DoClone, doSolve=true)
       let errorsAfter = atlasErrors()
 
       check errorsAfter > errorsBefore
+      check atlasReporter.warnings > warningsBefore
       check not graph.root.active
 
       # Desired behavior: keep lazy deps deferred on UNSAT caused by non-lazy deps.

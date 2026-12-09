@@ -78,7 +78,8 @@ proc processCloneEpoch(
   if cloneJobs.len == 0:
     return
 
-  notice root.projectName, "Cloning packages in parallel:", $cloneJobs.len
+  notice root.projectName, "Cloning", $cloneJobs.len,
+    "packages in parallel (up to", $context().parallelCloneWorkers, "at a time)"
   let cloneResults = runGitProgressJobs(
     cloneJobs.mapIt(it.progressJob),
     title = "atlas:clone",
@@ -137,12 +138,17 @@ proc registerReleaseDependencies(
         nc.explicitVersions.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).incl(VersionTag(v: Version($(interval)), c: commit))
       if pkgUrl notin nc.packageToDependency:
         let state =
-          if not hasRequestedFeature(pkg.url.shortName, pkg.url.projectName, feature): LazyDeferred
+          if not hasRequestedFeature(pkg.url.shortName, pkg.url.projectName,
+                                     release.name, pkg.name, feature,
+                                     pkg.isRoot): LazyDeferred
           else: childDependencyState(pkg, deferChildDeps)
         debug pkg.url.projectName, "Found new feature pkg:", pkgUrl.projectName, "url:", $pkgUrl.url, "projectName:", $pkgUrl.projectName, "state:", $state
         let pkgDep = nc.initPackage(pkgUrl, state)
         nc.packageToDependency[pkgUrl] = pkgDep
-      elif hasRequestedFeature(pkg.url.shortName, pkg.url.projectName, feature) and nc.packageToDependency[pkgUrl].state == LazyDeferred and childDependencyState(pkg, deferChildDeps) != LazyDeferred:
+      elif hasRequestedFeature(pkg.url.shortName, pkg.url.projectName,
+                               release.name, pkg.name, feature, pkg.isRoot) and
+          nc.packageToDependency[pkgUrl].state == LazyDeferred and
+          childDependencyState(pkg, deferChildDeps) != LazyDeferred:
         warn pkg.url.projectName, "Changing LazyDeferred feature pkg to DoLoad:", $pkgUrl.url
         nc.packageToDependency[pkgUrl].state = DoLoad
 
@@ -155,35 +161,6 @@ proc enrichPackageDependencies(
   ## This is intentionally separate from release parsing/cache loading.
   for _, release in pkg.versions:
     nc.registerReleaseDependencies(pkg, release, deferChildDeps)
-
-proc addFeatureDependencies(pkg: Package) =
-  ## Marks root package feature requirements as active when requested by context flags.
-  ## This can reopen root processing so newly enabled feature dependencies are traversed.
-
-  var featuresAdded = false
-  let requested =
-    if allFeaturesRequested(): "all"
-    else: context().features.toSeq().join(", ")
-  warn pkg.url.projectName, "adding feature dependencies for root package; features:", requested, "versions:", $(pkg.versions.keys().toSeq().mapIt($it).join(", "))
-  for ver, rel in pkg.versions:
-    for flag in rel.features.keys():
-      if not hasRequestedFeature(pkg.url.shortName, pkg.url.projectName, flag):
-        continue
-      info pkg.url.projectName, "checking feature:", $flag, "in version:", $rel.version
-      let fdep = rel.features[flag]
-      for pkgUrl, interval in items(fdep):
-        info pkg.url.projectName, "adding feature reqsByFeatures:", $flag, "for:", $pkgUrl.url
-        withValue(rel.reqsByFeatures, pkgUrl, reqsByFeatures):
-          if flag notin reqsByFeatures[]:
-            reqsByFeatures[].incl(flag)
-            featuresAdded = true
-        do:
-          rel.reqsByFeatures[pkgUrl] = initHashSet[string]()
-          rel.reqsByFeatures[pkgUrl].incl(flag)
-  
-  if featuresAdded:
-    warn pkg.url.projectName, "feature dependencies added"
-    pkg.state = Found
 
 proc traverseDependency*(
     nc: var NimbleContext;
@@ -205,6 +182,32 @@ proc traverseDependency*(
     pkg.versions.clear()
 
   for (ver, rel) in releaseInfo.releases:
+    if mode == ExplicitVersions and (ver.vtag.isTip or ver.vtag.isPinned):
+      var versionsAtCommit: seq[PackageVersion]
+      var hasRegularVersion = false
+      for existing in pkg.versions.keys:
+        if existing.commit == ver.commit:
+          versionsAtCommit.add(existing)
+          if existing.version.string.len == 0 or existing.version.string[0] != '#':
+            hasRegularVersion = true
+
+      if ver.vtag.isTip:
+        for existing in versionsAtCommit:
+          if existing.version.string.len == 0 or existing.version.string[0] != '#':
+            existing.vtag.isTip = true
+          elif existing.version.isHead() or existing.version.isCommit():
+            pkg.versions.del(existing)
+        if hasRegularVersion:
+          continue
+      else:
+        for existing in versionsAtCommit:
+          if existing.version.string.len == 0 or existing.version.string[0] != '#':
+            existing.vtag.isPinned = true
+          elif existing.version.isHead() or existing.version.isCommit():
+            pkg.versions.del(existing)
+        if hasRegularVersion:
+          continue
+
     if mode != ExplicitVersions and ver in pkg.versions:
       error pkg.url.projectName, "duplicate release found:", $ver.vtag, "new:", repr(rel)
       error pkg.url.projectName, "... existing: ", repr(pkg.versions[ver])
@@ -217,9 +220,6 @@ proc traverseDependency*(
   pkg.state = Processed
 
   nc.enrichPackageDependencies(pkg, deferChildDeps)
-
-  if pkg.isRoot and (context().features.len > 0 or allFeaturesRequested()):
-    addFeatureDependencies(pkg)
 
 proc loadDependency*(
     nc: NimbleContext,
@@ -341,6 +341,16 @@ proc processPendingPackages(
           processing = true
           continue
 
+        # Local file dependencies are copied by loadDependency and do not go
+        # through the parallel git clone queue. Keep its empty `ondisk`
+        # precondition intact by handling them before preparing the queued
+        # clone path below.
+        if pkg.url.isFileProtocol:
+          nc.loadDependency(pkg, onClone)
+          trace pkg.projectName, "expanded pkg:", pkg.repr
+          processing = true
+          continue
+
         let officialUrl = nc.lookup(pkg.projectName())
         let isFork = pkg.isFork
 
@@ -372,10 +382,6 @@ proc processPendingPackages(
           if onClone == DoNothing:
             pkg.state = Error
             pkg.errors.add "Not found"
-          elif pkg.url.isFileProtocol:
-            nc.loadDependency(pkg, onClone)
-            trace pkg.projectName, "expanded pkg:", pkg.repr
-            processing = true
           else:
             let checkoutDir = pkg.prepareCloneCheckoutDir()
             cloneJobs.add PendingCloneJob(

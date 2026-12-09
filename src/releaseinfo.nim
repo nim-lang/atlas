@@ -17,6 +17,8 @@ import std / [os, strutils, tables, sequtils, sets, algorithm, paths]
 import basic/[context, deptypes, versions, nimbleparser, reporters, gitops, pkgurls, nimblecontext, dependencycache]
 
 type
+  VersionRun = tuple[version: Version, base: CommitHash]
+
   PackageReleaseInfo* = object
     currentCommit*: CommitHash
     expandedExplicitVersions*: seq[VersionTag]
@@ -45,7 +47,7 @@ proc processNimbleRelease*(
     release: VersionTag;
 ): NimbleRelease =
   ## Loads and parses the Nimble file for a specific package release candidate.
-  ## Historical releases are read from git contents and materialized only temporarily.
+  ## Historical contents are cached by commit and materialized only temporarily.
   trace pkg.url.projectName, "Processing release:", $release
 
   var nimbleFiles: seq[NimbleFileSource]
@@ -57,7 +59,7 @@ proc processNimbleRelease*(
     result = NimbleRelease(status: HasBrokenRelease, err: "no commit")
     return
   else:
-    nimbleFiles = findGitNimbleFiles(pkg, release.commit)
+    nimbleFiles = loadGitNimbleFiles(pkg, release.commit)
 
   if nimbleFiles.len() == 0:
     info "processRelease", "skipping release: missing nimble file:", $release
@@ -83,12 +85,17 @@ proc addRelease(
   ## Parses one release candidate and appends it to the pending version list.
   ## The returned release version is normalized against tag or Nimble-file metadata.
   var pkgver = vtag.toPkgVer()
+  pkgver.vtag.isPinned = vtag.v.isCommit()
   trace pkg.url.projectName, "Adding Nimble version:", $vtag
   try:
     let release = nc.processNimbleRelease(pkg, vtag)
 
-    if vtag.v.string == "":
+    if vtag.v.string == "" or
+        ((vtag.v.isHead() or vtag.v.isCommit()) and not pkg.isRoot and
+          release.version.string != ""):
       pkgver.vtag.v = release.version
+      if vtag.v.isHead():
+        pkgver.vtag.isTip = true
       trace pkg.url.projectName, "updating release tag information:", $pkgver.vtag
     elif release.version.string == "":
       warn pkg.url.projectName, "nimble file missing version information:", $pkgver.vtag
@@ -102,6 +109,64 @@ proc addRelease(
   except CatchableError as e:
     info pkg.url.projectName, "error processing nimble release:", $vtag, "error:", $e.msg
     return false
+
+proc addCommitDistance(
+    pkg: Package;
+    versionBase: CommitHash;
+    version: PackageVersion
+) =
+  let distance = commitDistance(pkg.ondisk, versionBase, version.commit)
+  if distance > 0:
+    version.vtag.v = version.vtag.v.withCommitDistance(Natural(distance))
+
+proc loadInferredReleases(
+    nc: var NimbleContext;
+    pkg: Package;
+    commits: seq[VersionTag];
+    versionBases: var Table[string, CommitHash];
+    versionRuns: var seq[VersionRun];
+    includeDistances = true
+): seq[(PackageVersion, NimbleRelease)] =
+  ## Loads Nimble-file commits in chronological order and records the commit
+  ## where each run of an exact version string began.
+  var previousVersion = ""
+  var versionBase: CommitHash
+  for commit in commits:
+    var release: seq[(PackageVersion, NimbleRelease)]
+    if release.addRelease(nc, pkg, commit):
+      let version = release[0][1].version.string
+      if result.len == 0 or version != previousVersion:
+        versionBase = commit.c
+        versionBases[version] = versionBase
+        versionRuns.add((release[0][1].version, versionBase))
+      if includeDistances:
+        addCommitDistance(pkg, versionBase, release[0][0])
+      result.add(release[0])
+      previousVersion = version
+
+proc loadInferredReleases(
+    nc: var NimbleContext;
+    pkg: Package;
+    commits: seq[VersionTag];
+    versionBases: var Table[string, CommitHash]
+): seq[(PackageVersion, NimbleRelease)] =
+  var versionRuns: seq[VersionRun]
+  result = nc.loadInferredReleases(pkg, commits, versionBases, versionRuns)
+
+proc findVersionBase(
+    pkg: Package;
+    versionRuns: openArray[VersionRun];
+    version: Version;
+    target: CommitHash
+): CommitHash =
+  ## Finds the nearest run of `version` that is an ancestor of `target`.
+  var nearestDistance = high(int)
+  for run in versionRuns:
+    if run.version == version:
+      let distance = commitDistance(pkg.ondisk, run.base, target)
+      if distance >= 0 and distance < nearestDistance:
+        nearestDistance = distance
+        result = run.base
 
 proc deduplicateReleases(
     pkg: Package;
@@ -137,10 +202,10 @@ proc loadPackageReleaseInfo*(
   )
   result.currentCommit = repo.currentCommit
   pkg.originHead = repo.originTip.commit()
-
   if canUsePackageReleaseCache(pkg, mode, result.expandedExplicitVersions):
+    let tagRefs = tagRefsSnapshot(repo)
     var cachedReleases: seq[PackageReleaseCacheEntry]
-    if loadPackageReleaseCache(pkg, result.currentCommit, cachedReleases):
+    if loadPackageReleaseCache(pkg, result.currentCommit, cachedReleases, tagRefs):
       for entry in cachedReleases:
         result.releases.add((entry.vtag.toPkgVer(), entry.release))
       result.loadedFromCache = true
@@ -172,19 +237,61 @@ proc loadPackageReleaseInfo*(
       version = vtag
       debug pkg.url.projectName, "explicit version:", $version, "vtag:", repr vtag
 
+    var pendingVersions: seq[VersionTag]
     for version in result.expandedExplicitVersions:
+      if version.commit.isEmpty():
+        warn pkg.url.projectName, "explicit version has empty commit:", $version
+      elif version.toPkgVer() notin pkg.versions:
+        var reused = false
+        if version.isTip or version.version.isCommit():
+          for existing, release in pkg.versions:
+            if existing.commit == version.commit and existing.version.string.len > 0 and
+                existing.version.string[0] != '#':
+              # traverseDependency retains this regular release and only updates
+              # its tip/pin flags. Reuse its metadata instead of scanning history
+              # and parsing a release that would then be discarded.
+              var vtag = existing.vtag
+              vtag.isTip = version.isTip
+              vtag.isPinned = version.version.isCommit()
+              result.releases.add((vtag.toPkgVer(), release))
+              debug pkg.url.projectName, "reusing release at explicit commit:", $version.commit
+              reused = true
+              break
+        if not reused:
+          pendingVersions.add version
+
+    var versionBases: Table[string, CommitHash]
+    var versionRuns: seq[VersionRun]
+    if pendingVersions.anyIt(it.isTip or it.version.isCommit()):
+      let nimbleCommits = nc.collectNimbleVersions(pkg, repo)
+      # Only the version bases are needed here, not distances for every
+      # historical candidate. Compute distances for the requested releases below.
+      discard nc.loadInferredReleases(
+        pkg, nimbleCommits, versionBases, versionRuns, includeDistances = false)
+
+    for version in pendingVersions:
       debug pkg.url.projectName, "check explicit version:", repr version
       if version.commit.isEmpty():
         warn pkg.url.projectName, "explicit version has empty commit:", $version
       elif version.toPkgVer() notin pkg.versions:
         debug pkg.url.projectName, "add explicit version:", $version
-        discard result.releases.addRelease(nc, pkg, version)
+        var releases: seq[(PackageVersion, NimbleRelease)]
+        if releases.addRelease(nc, pkg, version):
+          let releaseVersion = releases[0][1].version.string
+          if version.isTip and versionBases.hasKey(releaseVersion):
+            addCommitDistance(pkg, versionBases[releaseVersion], releases[0][0])
+          elif version.version.isCommit():
+            let versionBase = findVersionBase(
+              pkg, versionRuns, releases[0][1].version, version.commit)
+            if not versionBase.isEmpty():
+              addCommitDistance(pkg, versionBase, releases[0][0])
+          result.releases.add(releases[0])
 
   of AllReleases:
     try:
       var uniqueCommits: HashSet[CommitHash]
       var nimbleVersions: HashSet[Version]
-      var nimbleCommits = nc.collectNimbleVersions(pkg, repo)
+      let nimbleCommits = nc.collectNimbleVersions(pkg, repo)
 
       debug pkg.url.projectName, "nimble explicit versions:", $explicitVersions
       for version in explicitVersions:
@@ -203,19 +310,22 @@ proc loadPackageReleaseInfo*(
       if tags.len() == 0 or IncludeTagsAndNimbleCommits in context().flags:
         # Use Nimble-file commit versions only when tags are absent or explicitly requested.
         # Otherwise deleted tags could be reintroduced as inferred releases.
+        var versionBases: Table[string, CommitHash]
+        var inferredReleases = nc.loadInferredReleases(pkg, nimbleCommits, versionBases)
         if NimbleCommitsMax in context().flags:
           # Reverse the order so the newest commit is preferred for each version.
-          nimbleCommits.reverse()
+          inferredReleases.reverse()
 
-        debug pkg.url.projectName, "nimble commits:", $nimbleCommits
-        for tag in nimbleCommits:
-          if not uniqueCommits.containsOrIncl(tag.c):
-            var vers: seq[(PackageVersion, NimbleRelease)]
-            let added = vers.addRelease(nc, pkg, tag)
-            if added and not nimbleVersions.containsOrIncl(vers[0][0].vtag.v):
-              result.releases.add(vers)
+        debug pkg.url.projectName, "nimble commits:", $inferredReleases.mapIt(it[0].vtag)
+        for inferred in inferredReleases:
+          if not uniqueCommits.containsOrIncl(inferred[0].commit):
+            if not nimbleVersions.containsOrIncl(inferred[1].version):
+              result.releases.add(inferred)
           else:
-            error pkg.url.projectName, "traverseDependency skipping nimble commit:", $tag, "uniqueCommits:", $(tag.c in uniqueCommits), "nimbleVersions:", $(tag.v in nimbleVersions)
+            error pkg.url.projectName, "traverseDependency skipping nimble commit:",
+              $inferred[0].vtag, "uniqueCommits:",
+              $(inferred[0].commit in uniqueCommits), "nimbleVersions:",
+              $(inferred[1].version in nimbleVersions)
 
         if not result.currentCommit.isEmpty() and not uniqueCommits.containsOrIncl(result.currentCommit):
           # Existing checkouts can be detached or on a non-default branch.
@@ -223,8 +333,12 @@ proc loadPackageReleaseInfo*(
           var vers: seq[(PackageVersion, NimbleRelease)]
           let currentTag = VersionTag(v: Version"", c: result.currentCommit)
           let added = vers.addRelease(nc, pkg, currentTag)
-          if added and not nimbleVersions.containsOrIncl(vers[0][0].vtag.v):
-            result.releases.add(vers)
+          if added:
+            let currentVersion = vers[0][1].version
+            if versionBases.hasKey(currentVersion.string):
+              addCommitDistance(pkg, versionBases[currentVersion.string], vers[0][0])
+            if not nimbleVersions.containsOrIncl(currentVersion):
+              result.releases.add(vers)
 
       if result.releases.len() == 0:
         let vtag = VersionTag(v: Version"#head", c: initCommitHash(result.currentCommit, FromHead))
@@ -238,4 +352,4 @@ proc loadPackageReleaseInfo*(
   result.releases = deduplicateReleases(pkg, result.releases)
 
   if canUsePackageReleaseCache(pkg, mode, result.expandedExplicitVersions):
-    savePackageReleaseCache(pkg, result.currentCommit, result.releases)
+    savePackageReleaseCache(pkg, result.currentCommit, result.releases, tagRefsSnapshot(repo))

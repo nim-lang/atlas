@@ -44,6 +44,72 @@ Likewise, you can move a project to the `deps` directory, turning it into a depe
 The only distinction between a project and a dependency is its location. For dependency resolution
 a project always has a higher priority than a dependency.
 
+### Version constraints and root pins
+
+Atlas accepts Nimble's exact versions and comparison operators (`==`, `>`, `>=`,
+`<`, `<=`), plus the compatible-version operators `^=` and `~=`. For example,
+`^= 1.2.3` means `>= 1.2.3 & < 2.0.0`, while `~= 1.2.3` means
+`>= 1.2.3 & < 1.3.0`. For zero-major versions, `^= 0.4.1` stops before `0.5.0`
+and `^= 0.0.3` stops before `0.0.4`, while `~= 0.0.3` stops before `0.1.0`.
+Both `^= 0.2.3` and `~= 0.2.3` mean `>= 0.2.3 & < 0.3.0`. Nimble's shorter
+tilde form `~= 0.4` stops before `1.0.0`.
+
+Two requirements can be joined with `&`, using any supported version operator
+on either side, in either order:
+
+```nim
+requires "example < 2.0 & >= 1.0"
+requires "another ^= 1.2.3 & < 1.5.0"
+```
+
+Both sides must match. As in Nimble, at most one explicit `&` is allowed in each
+requirement string. Missing bounds and unparsed trailing text are errors. Atlas
+also retains its comma separator (`>= 1.0, < 2.0`), single `=` alias, and `*`
+for any version.
+
+The *root project* is your application or library; *transitive dependencies* are
+the dependencies requested by its dependencies.
+
+What gets selected:
+
+- Atlas chooses one release of each required package that satisfies the applicable
+  requirements.
+- Only the selected release's dependencies apply. Reading an older manifest does
+  not activate its dependencies or combine them with a newer release's requirements.
+- Feature dependencies apply only when their feature is enabled.
+
+When your root pin wins:
+
+- If your project requires `siwin#6e37ac8` and a dependency requires `siwin#head`,
+  Atlas uses your pinned commit for that repository. You can keep a known-good
+  commit even when the repository's tip moves.
+- A pin in an enabled root feature works the same way. A disabled feature's pin
+  has no effect.
+
+What still has to agree:
+
+- Transitive version bounds, named branches, and explicit commit hashes remain
+  binding. The root-pin override applies only to transitive `#head` requests.
+- Two incompatible root requirements still conflict, including a root commit pin
+  paired with a root `#head` that points elsewhere.
+- A commit pin means that exact commit, not any later commit containing it.
+
+When requirements conflict:
+
+- Atlas reports the incompatible requirements and the packages or features that
+  requested them where it can identify the cause.
+- Lazy loading normally follows the selected releases. If a solve fails, Atlas
+  may load more reachable metadata: a dependency can introduce a previously
+  unknown commit candidate. These retries follow each release's version bounds,
+  rather than treating all historical dependencies as one combined requirement.
+- For more complex conflicts, Atlas lists root requirements and matching loaded
+  releases. Use `--verbosity:debug` for release-level details.
+- If resolution fails, Atlas leaves the existing `nim.cfg` untouched and skips
+  dependency activation and build steps. Commands that record errors finish with
+  an error summary, repeating up to five recent errors so the failure stays visible.
+- Every command ends with a clear success or failure footer. The footer remains
+  visible at error-only verbosity.
+
 
 ## No magic
 
@@ -55,21 +121,61 @@ edit these manually too, Atlas doesn't touch what should be left untouched.
 
 Atlas uses git commits internally; version requirements are translated
 to git commits via git tags and a fallback of searching Nimble file commits.
+When Atlas identifies an untagged commit after a Nimble version bump, it shows
+the number of intervening commits as SemVer build metadata. For example, the
+fifth commit after version `1.2.3` is displayed as `1.2.3+5@abcdef12`. Build
+metadata does not change SemVer precedence, so it still satisfies requirements
+for `1.2.3` while making the checkout's distance from the version bump visible.
+This display is also used when a `#head` requirement selects that commit; the
+resolved version is shown once with a trailing `^`, rather than as a separate
+`#head` release. An explicit commit requirement uses the same nearest-version
+display and adds `[pinned]`, for example `1.2.3+5@abcdef12 [pinned]`. Commit
+requirements retain their full hashes internally but are shortened to eight
+characters in version-selection output.
 
 Atlas uses URLs internally; Nimble package names are translated to URLs
-via Nimble's  `packages.json` file. Atlas uses "shortnames" for known URLs from
-packages. Unofficial URLs, including forks, using a name triplet of the form
-`projectName.author.host`. For example Atlas would be `atlas.nim-lang.github.com`. Packages can be added using `nameOverrides` in `atlas.config` which adds a new name to URL mapping.
-Atlas downloads `packages.json` into `deps/_packages` by default; pass
-`--packagesRepo` to keep the git-clone behavior for the full packages repo.
+via Nimble's `packages.json` file. Repository URLs identify what Atlas clones,
+but package names determine dependency directory and feature names. Explicit
+URLs and forge aliases derive that name from the `.nimble` filename after
+checkout. For example, a `nim-markdown` repository containing `markdown.nimble`
+uses `deps/markdown` and `features.markdown.*`.
+
+Unofficial URLs, including forks, use a name triplet of the form
+`projectName.author.host` when Atlas must disambiguate packages with the same
+name. For example, Atlas would be `atlas.nim-lang.github.com`. Packages can be
+added using `nameOverrides` in `atlas.config`, which adds a new name-to-URL
+mapping.
+Atlas refreshes `packages.json` in `deps/.cache` from the Git checkout in
+`deps/.packages` when one exists. Otherwise it downloads the index over HTTPS,
+requesting an uncompressed response on Windows and on systems without `gzip`.
+If the download fails, Atlas makes a shallow clone of `nim-lang/packages` in
+`deps/.packages` and reuses it on later refreshes. Pass `--packagesRepo` to use
+Git on the first refresh. Atlas moves an existing `deps/_packages` checkout to
+`deps/.packages` when it is available.
 If dependency URLs use `git://`, pass `--forceGitToHttps` to rewrite them to
 `https://` before cloning.
 
 Atlas caches parsed dependency release metadata in `deps/.cache`. Each cache
 file is scoped to one package URL and is reused only while the package's remote
-HEAD, local checked-out commit, and relevant release-collection flags still
-match. If those inputs change, Atlas reparses the package's Nimble files and
-rewrites the cache.
+HEAD, local checked-out commit, fetched tag refs, and relevant
+release-collection flags still match. If those inputs change, Atlas reparses
+the package's Nimble files and rewrites the cache. This includes a new tag
+published at an existing commit after `atlas install --update` fetches it.
+
+Explicit commit and branch requirements are resolved separately. When a pin or
+`#head` resolves to a commit already represented by a regular release, Atlas
+reuses that release's metadata, including metadata loaded from cache. Ref names
+are still resolved again, so a moving branch can select a new commit. For unseen
+explicit commits, Atlas scans Nimble-file history to find version bases, but
+calculates distances only for the requested releases.
+
+Historical Nimble-file contents are also cached under
+`deps/.cache/nimble-files-v1`, scoped to the package, subdirectory, and full Git
+commit hash. This avoids repeated Git tree and file reads across installs.
+Atlas still parses those contents with the current workspace's dependency
+mappings and settings. New commits use separate entries, working-tree files
+are read directly, and corrupt entries are rebuilt from Git. Failed Git reads
+and ambiguous or missing Nimble-file selections are not cached.
 
 In addition to full URLs and package names, Atlas supports a shorthand
 **forge alias** syntax of the form `<alias>:<user>/<repo>`. The supported
@@ -154,11 +260,30 @@ For example:
   atlas link ../other-project
 ```
 
-This will link the other project and make its dependencies available to your current project. The other project must be another Atlas project and have a Nimble file.
+This will link the other project and make its dependencies available to your current project. The other project must be another Atlas project and have a Nimble file. Run `atlas install` in the linked project first so Atlas can create its current dependency activation cache. This is required when linking projects last installed by an older Atlas version.
 
 The linked project will be added to this project's Nimble file if it's not already present.
 
 Note, that the other project's `nameOverrides` and `urlOverrides` *aren't* imported. You may need to import the name-overrides to properly use the deps. This is due to the triplet-naming above.
+
+### Unlink <package>
+
+Remove a linked package from the current project, including its `nimble-link`
+files, activation-cache entries, and generated `nim.cfg` paths. By default,
+Atlas also removes the linked package's cached child dependencies:
+
+```
+  atlas unlink other-project
+```
+
+Children still needed by another active dependency are kept linked.
+
+Use `--only` to remove just the named package while keeping its child
+dependencies linked:
+
+```
+  atlas unlink --only other-project
+```
 
 ### Use / Update <url>/<package name>
 
@@ -184,9 +309,14 @@ If a when statement isn't supported consider using `feature` statements instead.
 
 Features in Nimble files enable optional requirements for things different scenarios. This is useful when dealing with scenarios like testing only dependencies.
 
-*Note*: Features aren't saved to the Atlas config. Pass `atlas --feature=foobar`
-when doing commands that should enable a feature, or pass `--keepFeatures`/`-k`
-to reuse feature defines from the current `nim.cfg`.
+Pass `--feature=foobar` to enable a feature in the root package or
+`--feature=dependency.foobar` to enable one in a dependency. Feature requests
+apply to the current command. Pass `--keepFeatures` or `-k` to reuse feature
+defines from the current `nim.cfg`.
+
+Pass `--allFeatures` to enable every feature declared by the root package.
+Dependency features can still be requested with a qualified `--feature` flag
+or through Nimble requirements such as `requires "somelib[testing]"`.
 
 ```nim
 require "normallib"
@@ -197,11 +327,27 @@ feature "testing":
 
 Features are lazily cloned by Atlas until they are specified by either a requires feature or passed from the command line.
 
+Atlas automatically enables the root package's `dev` and `patch` features, matching
+Nimble. Declare development-only dependencies with `dev:`; `patch` uses a regular
+`feature "patch":` block. Feature names are scoped to the package that declares
+them. Compiler defines use the Nimble package name, defaulting
+to the `.nimble` filename when no name is declared. For example,
+`--define:features.my_package.testing` is independent of the repository or
+dependency alias name.
+
 In Nimble files you can enable features for a a given package like so:
 ```nim
-require "somelib[testing]"
-require "anotherlib[testing, async]"
+requires "somelib >= 1.0[testing]"
+requires "anotherlib >= 2.0 [testing, async]"
 ```
+
+Atlas also accepts the older `somelib[testing] >= 1.0` placement, but warns when
+a version constraint follows the feature list. Move the feature list to the end
+of the requirement to match Nimble's syntax.
+
+As with Nimble, requesting a dependency feature always emits its compiler define.
+The dependency does not need to declare the feature; a declaration is only needed
+when activating the feature should add more package requirements.
 
 
 ### Search <term term2 term3 ...>
@@ -213,6 +359,93 @@ in its description (or name or list of tags).
 ### Install
 
 Use the project's `.nimble` file to set up dependencies.
+
+Dependency repositories are cloned and updated in parallel by default, using
+six workers by default. Use `--no-thread`/`-T` to process them sequentially. The legacy
+`-t` option remains accepted, and `--parallel[=count]`/`-t[=count]` can still
+select the worker count.
+
+### Run Nimble tasks
+
+Use `atlas-run` to list or run tasks from the current project's `.nimble` file:
+
+```
+atlas-run task --list
+atlas-run task docs
+atlas-run --project path/to/project.nimble task test -- --flag
+```
+
+Use `atlas-run build` to compile every binary declared by the project's
+`.nimble` file. Arguments after `--` are passed to the Nim compiler for each
+binary:
+
+```
+atlas-run build
+atlas-run build --list
+atlas-run build --backend:cpp
+atlas-run build --backend:js
+atlas-run build -- -d:release --mm:orc
+```
+
+Use `atlas-run tests` to run project tests matching `tests/t*.nim` in parallel.
+Use `--backend:ic`, `--backend:cpp`, or `--backend:js` to select the Nim
+compiler command; without it, tests use `nim c`. JavaScript tests are run with
+`node` after compilation. The same option works with `build` and overrides the
+backend from the project's `.nimble` file.
+IC tests default to one test job because the compiler runs work in parallel;
+use `--jobs:N` or `--jobs:auto` to override this. IC tests share a compiler
+cache by default; other backends use a separate cache per test. Use
+`--cache-mode:separate` or `--cache-mode:shared` to override the default, and
+`--nimcache` to choose the cache root. Shared mode uses the root directly as
+the compiler's cache directory. The default root is `deps/.nimcache` for all
+backends. When running multiple jobs, per-test caches avoid concurrent
+compilers writing to the same cache.
+Some builds can exit successfully after a `std/unittest` failure. Atlas-run
+can treat a standard `[FAILED]` output line as a failure; this is enabled by
+default for IC and disabled for other backends. Use `--unittest-failures:on`
+or `--unittest-failures:off` to override it. Custom formatters that suppress
+that line cannot be detected this way, and other output using the same line
+format is also treated as a failure.
+Successful compiler output is hidden by default; use `--compiler-output` to
+include it, and `--only-errors` to print only failed test chunks. Use
+`--stream` to print output as it arrives with `--jobs:1`, or in labeled chunks
+about every five seconds when tests run in parallel. `--stats` prints the
+compile and run time for each test. Use `--compile-only` to compile matching
+tests without running them:
+
+Selectors are positional arguments. A selector can be a test module name,
+filename, relative path, absolute path, or glob pattern; multiple selectors run
+each matched file once. Selectors without a path separator select discovered
+tests: `foo` matches `tests/tfoo*.nim`, and `foo.nim` matches
+`tests/tfoo.nim`. Selectors with a path separator are direct project-relative
+or absolute Nim files or glob patterns, so `examples/*.nim` selects those
+example files directly.
+
+Compiler flags can be provided with `NIMFLAGS` or after `--`. When both are
+used, arguments after `--` are passed after `NIMFLAGS`, so they take precedence
+for repeated Nim compiler options. Use one or more `--skip` options after
+normal selectors to remove matching tests from the selected set.
+
+```
+atlas-run tests
+atlas-run tests --jobs:4
+atlas-run tests --stream
+atlas-run tests --stats
+atlas-run tests --backend:ic
+atlas-run tests --backend:cpp
+atlas-run tests --backend:js
+atlas-run tests --nimcache:deps/.nimcache/atlas-run
+atlas-run tests --no-shuffle
+atlas-run tests --only-errors
+atlas-run tests --compiler-output
+atlas-run tests --compile-only
+atlas-run tests --list
+atlas-run tests tatlasrun
+atlas-run tests --compile-only examples/*.nim
+atlas-run tests t --skip integration --skip slow
+NIMFLAGS="-d:release" atlas-run tests
+atlas-run tests tatlasrun -- -d:release --mm:orc
+```
 
 ### Update [filter]
 
@@ -313,6 +546,46 @@ atlas env 1.6.12
 atlas env devel
 ```
 
+For a tagged release, Atlas downloads the prebuilt binary for the current platform
+from the Nim release index. If that version or platform has no binary, Atlas builds
+Nim from source instead. Use `--binary` to require a binary or `--source` to always
+build from source:
+
+```
+atlas env 2.2.10 --binary
+atlas env 2.2.10 --source
+```
+
+Binary downloads are verified when the release index provides a checksum. Download,
+checksum, and extraction failures are reported rather than falling back to a source
+build. The source path uses Nim's standard `build_all.sh` script on UNIX and
+`build_all.bat` on Windows. The `devel` version is always built from source, and
+`atlas env devel --binary` is an error.
+
+To build a custom Nim checkout, pass `--git-ref` with a branch, tag, commit SHA,
+or explicit Git ref. This implies a source build. The environment name is local
+to the workspace, so use a name without path separators. By default Atlas uses
+the upstream Nim repository; pass `--git-url` to build a fork or other remote:
+
+```
+atlas env nim-develop --git-ref=devel
+atlas env nim-fix --git-ref=4fcb2ea7b9be2a40b5679c1ba4d41f2bd1b2247f
+atlas env my-nim --git-url=https://github.com/me/Nim.git --git-ref=fix/windows
+```
+
+`--git-url` requires `--git-ref`, and Git source selection cannot be combined
+with `--binary`. Atlas resolves the requested ref to a full commit SHA, checks it
+out detached, and records the URL, requested ref, and SHA under `nimEnvs` in
+`atlas.config`.
+
+In GitHub Actions, use `--github-path` to append the installed Nim `bin` directory
+to the runner's `GITHUB_PATH` environment file. Nim will then be available on
+`PATH` in subsequent steps of the current job:
+
+```
+atlas env 2.2.10 --binary --github-path
+```
+
 When completed, run `source deps/nim-1.6.12/activate.sh` on UNIX and `deps\nim-1.6.12\activate.bat` on Windows.
 
 
@@ -354,6 +627,28 @@ For the "mylibrary" dependency with versions 1.0.0, 1.1.0, and 2.0.0, if you set
 to `MinVer` and specify multiple minimum versions, the highest version among the minimum
 required versions will be selected. For example, if you specify a minimum requirement of
 both `>=1.0.0` and `>=2.0.0`, the selected version would be 2.0.0.
+
+
+### Resolution diagnostics
+
+After loading releases, Atlas checks for conflicts that follow directly from
+mandatory requirements before running SAT. For example, a root requirement
+`siwin#abcdef` conflicts if every permitted release of another required package
+needs a different Siwin commit. The error names the dependency and shows the
+requirements, originating package versions, enabled features, and loaded
+releases involved. An existing root pin alone is valid; unused historical
+releases and disabled features do not impose requirements. Deferred dependencies
+remain unknown until loaded.
+
+For conflicts that still require SAT, Atlas prints the root requirements and
+their matching loaded releases, followed by up to ten individual release
+mismatches. These mismatches explain rejected candidates; they are not a minimal
+set of conflicting constraints. Use `--showGraph` to inspect transitive
+requirements or `--verbosity=debug` to see the remaining release mismatches.
+Rejected candidates do not produce warnings during successful resolution.
+
+The `selected:` output is sorted by dependency name, ignoring case, with each
+dependency's version rows kept together.
 
 
 ## Reproducible builds / lockfiles

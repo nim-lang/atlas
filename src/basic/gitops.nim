@@ -32,6 +32,7 @@ type
     GitPull = "git -C $DIR pull",
     GitCurrentCommit = "git -C $DIR log -n1 --format=%H"
     GitMergeBase = "git -C $DIR merge-base"
+    GitRevList = "git -C $DIR rev-list"
     GitLsFiles = "git -C $DIR ls-files"
     GitLog = "git -C $DIR log --format=%H"
     GitLogLocal = "git -C $DIR log --format=%H HEAD"
@@ -307,7 +308,9 @@ proc remoteNameFromGitUrl*(rawUrl: string): string =
   if user.len == 0:
     repo
   else:
-    repo & "." & user & "." & u.hostname
+    const invalidChars = (invalidFilenameChars + {'~'}).toSeq().mapIt(($it, ""))
+    let sanitizedUser = user.multiReplace(invalidChars)
+    repo & "." & sanitizedUser & "." & u.hostname
 
 proc getRemoteUrlFor(path: Path; remote: string): string =
   result = configRemoteUrl(path, remote)
@@ -449,7 +452,7 @@ proc maybeUrlProxy*(url: Uri): Uri =
   if result.hostname == "github.com":
     result.path = result.path.strip(leading=false, trailing=true, {'/'})
 
-proc clone*(url: Uri, dest: Path; retries = 5): (CloneStatus, string) =
+proc clone*(url: Uri, dest: Path; retries = 5; shallow = false): (CloneStatus, string) =
   ## clone git repo.
   ##
   ## note clones don't use `--recursive` but rely in the `checkoutCommit`
@@ -458,7 +461,8 @@ proc clone*(url: Uri, dest: Path; retries = 5): (CloneStatus, string) =
 
   # retry multiple times to avoid annoying github timeouts:
   let extraArgs =
-    if $context().proxy != "" and DumbProxy in context().flags: ""
+    if shallow: "--depth=1"
+    elif $context().proxy != "" and DumbProxy in context().flags: ""
     elif ShallowClones in context().flags: "--depth=1"
     else: ""
 
@@ -500,6 +504,27 @@ proc clone*(url: Uri, dest: Path; retries = 5): (CloneStatus, string) =
 proc gitDescribeRefTag*(path: Path, commit: string): string =
   let (lt, status) = exec(GitDescribe, path, ["--tags", commit])
   result = if status == RES_OK: strutils.strip(lt) else: ""
+
+proc commitDistance*(path: Path; base, target: CommitHash): int =
+  ## Returns the number of commits after `base` leading to `target`.
+  ## Returns -1 when the commits are missing or `base` is not an ancestor.
+  if base.isEmpty() or target.isEmpty():
+    return -1
+
+  let (_, ancestorStatus) = exec(
+    GitMergeBase, path, ["--is-ancestor", base.h, target.h], Debug)
+  if ancestorStatus != RES_OK:
+    return -1
+
+  let (count, countStatus) = exec(
+    GitRevList, path, ["--count", base.h & ".." & target.h], Debug)
+  if countStatus == RES_OK:
+    try:
+      result = parseInt(count.strip())
+    except ValueError:
+      result = -1
+  else:
+    result = -1
 
 proc tipFromRef(path: Path; remoteName, remoteRef: string; errorReportLevel: MsgKind; isLocalOnly: bool): VersionTag =
   let commit =
@@ -562,6 +587,21 @@ proc findOriginTip*(repo: RepoMetadata; errorReportLevel: MsgKind = Warning): Ve
 proc findOriginTip*(path: Path; origin = "origin"; errorReportLevel: MsgKind = Warning, isLocalOnly = false): VersionTag =
   let repo = loadRepoMetadata(path, origin, errorReportLevel = errorReportLevel, isLocalOnly = isLocalOnly)
   findOriginTip(repo, errorReportLevel)
+
+proc tagRefsSnapshot*(repo: RepoMetadata; errorReportLevel: MsgKind = Debug): string =
+  ## Returns the tag refs used for release discovery, including their targets.
+  ##
+  ## Unlike the branch tip, this changes when a tag is added to an existing
+  ## commit, so release caches can use it to detect newly published versions.
+  if not isGitDir(repo.path):
+    return
+
+  var refs = @["--format=%(refname) %(objectname)", "refs/tags"]
+  if repo.remoteName.len > 0:
+    refs.add "refs/remotes/" & repo.remoteName & "/tags"
+  let (outp, status) = exec(GitForEachRef, repo.path, refs, errorReportLevel)
+  if status == RES_OK:
+    result = outp.strip()
 
 proc collectTaggedVersions*(repo: RepoMetadata; errorReportLevel: MsgKind = Debug): seq[VersionTag] =
   let tip = findOriginTip(repo, errorReportLevel)
@@ -788,11 +828,11 @@ proc checkoutGitCommitFull*(path: Path; commit: CommitHash; origin = "origin";
     else:
       debug($path, "updated submodules")
 
-proc gitPull*(path: Path) =
-  let (outp, status) = exec(GitPull, path, [])
+proc gitPull*(path: Path; errorReportLevel = Error) =
+  let (outp, status) = exec(GitPull, path, [], Debug)
   if status != RES_OK:
     debug path, "git pull error: \n" & outp.splitLines().mapIt("\n>>> " & it).join("")
-    error(path, "could not 'git pull'")
+    message(errorReportLevel, path, "could not 'git pull'")
 
 proc gitTag*(path: Path, tag: string) =
   let (_, status) = exec(GitTag, path, [tag])

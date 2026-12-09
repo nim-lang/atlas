@@ -34,6 +34,11 @@ type
     formula*: Formular
     mapping*: Table[VarId, SatVarInfo]
     idgen: int32
+    noVersionsFound: seq[string]
+
+  NoVersionIssues = ref object
+    messages: seq[string]
+    seen: HashSet[string]
 
 template withOpenBr(b, op, blk) =
   b.openOpr(op)
@@ -82,8 +87,69 @@ proc addCompatibleVersionChoice(b: var Builder; compatibleVersions: seq[VarId]) 
   var featureVersions: Table[VarId, seq[VarId]]
   b.addCompatibleVersionChoice(compatibleVersions, featureVersions)
 
-proc hasContextFeature(pkg: Package; feature: string): bool =
-  result = hasRequestedFeature(pkg.url.shortName, pkg.url.projectName, feature)
+proc packageFeatureName(pkg: Package; rel: NimbleRelease): string =
+  let fallbackName =
+    if pkg.name.len > 0: pkg.name
+    elif pkg.isRoot: pkg.url.projectName
+    else: pkg.url.shortName
+  let declaredName =
+    if rel.isNil: ""
+    else: rel.name
+  result = featurePackageName(declaredName, fallbackName)
+
+proc matchesFeaturePackageName(pkg: Package; rel: NimbleRelease;
+                               name: string): bool =
+  for candidate in [pkg.url.shortName, pkg.url.projectName, rel.name, pkg.name]:
+    if candidate.len > 0 and sameFeature(candidate, name):
+      return true
+
+proc activateRequiredDependencyFeatures(graph: DepGraph) =
+  ## Records every feature requested on an active dependency requirement.
+  ## Nimble emits the define even when the selected dependency does not declare
+  ## the feature; only declared features contribute additional requirements.
+  for pkg in allActiveNodes(graph):
+    let rel = pkg.activeNimbleRelease()
+    if not rel.isNil:
+      for depUrl, requestedFeatures in rel.reqsByFeatures:
+        if depUrl in graph.pkgs:
+          let depPkg = graph.pkgs[depUrl]
+          if depPkg.active and not depPkg.activeVersion.isNil:
+            let depRel = depPkg.activeNimbleRelease()
+            if not depRel.isNil:
+              for requestedFeature in requestedFeatures:
+                let declaredFeature = depRel.features.findFeature(requestedFeature)
+                let feature =
+                  if declaredFeature.len > 0: declaredFeature
+                  else: requestedFeature
+                depPkg.activeFeatures.addUniqueFeature(feature)
+
+proc canonicalFeatureDefine(graph: DepGraph; feature: string): string =
+  if not feature.startsWith(FeatureDefinePrefix):
+    if graph.root.isNil or graph.root.activeNimbleRelease().isNil:
+      return feature
+    return FeatureDefinePrefix &
+      graph.root.packageFeatureName(graph.root.activeNimbleRelease()) & "." & feature
+
+  let parts = feature.split(".")
+  if parts.len < 3:
+    return feature
+  let requestedPackage = parts[1]
+  let requestedFeature = parts[2..^1].join(".")
+  for pkg in allActiveNodes(graph):
+    let rel = pkg.activeNimbleRelease()
+    if rel.isNil:
+      continue
+    if pkg.matchesFeaturePackageName(rel, requestedPackage):
+      let declaredFeature = rel.features.findFeature(requestedFeature)
+      let featureName =
+        if declaredFeature.len > 0: declaredFeature
+        else: requestedFeature
+      return FeatureDefinePrefix & pkg.packageFeatureName(rel) & "." & featureName
+  result = feature
+
+proc hasContextFeature(pkg: Package; rel: NimbleRelease; feature: string): bool =
+  result = hasRequestedFeature(pkg.url.shortName, pkg.url.projectName,
+                               rel.name, pkg.name, feature, pkg.isRoot)
 
 proc requirementMatches*(query: VersionInterval; depVer: PackageVersion; depRel: NimbleRelease): bool =
   ## Match semver constraints against nimble-declared release versions, while
@@ -93,11 +159,162 @@ proc requirementMatches*(query: VersionInterval; depVer: PackageVersion; depRel:
   else:
     result = query.matches(depRel.version)
 
-proc hasSatisfiedFeatureDeps(graph: DepGraph; rel: NimbleRelease; featName: string): bool =
-  if featName notin rel.features:
+proc effectiveRequirement(graph: DepGraph; owner: Package; dep: PkgUrl;
+                          query: VersionInterval): VersionInterval =
+  ## A root commit pin takes precedence over a transitive moving #head.
+  ## Other constraints, including concrete transitive refs, remain binding.
+  result = query
+  if owner.isRoot or not query.isSpecial or not query.isHead or
+      graph.root.isNil:
+    return
+  var rootRelease: NimbleRelease
+  for _, rel in graph.root.validVersions():
+    if not rootRelease.isNil:
+      # Alternative root releases cannot impose unconditional overrides.
+      return
+    rootRelease = rel
+  if rootRelease.isNil:
+    return
+
+  for (url, requirement) in rootRelease.requirements:
+    if url == dep and requirement.isSpecial and Version($requirement).isCommit:
+      return requirement
+  for feature, reqs in rootRelease.features:
+    if hasContextFeature(graph.root, rootRelease, feature):
+      for (url, requirement) in reqs:
+        if url == dep and requirement.isSpecial and Version($requirement).isCommit:
+          return requirement
+
+type
+  RequiredDependency = tuple[url: PkgUrl, query: VersionInterval, source: string,
+                             features: seq[string], requestedQuery: VersionInterval]
+
+proc requiredDependencies(graph: DepGraph; pkg: Package; ver: PackageVersion;
+                          rel: NimbleRelease;
+                          requestedFeatures: seq[string] = @[]): seq[RequiredDependency] =
+  let source = pkg.url.projectName & " " & $ver & (if pkg.isRoot: " (root)" else: "")
+  for (dep, query) in rel.requirements:
+    result.add (dep, graph.effectiveRequirement(pkg, dep, query), source,
+                rel.reqsByFeatures.getOrDefault(dep).toSeq(), query)
+  for feature, reqs in rel.features:
+    if hasContextFeature(pkg, rel, feature) or requestedFeatures.containsFeature(feature):
+      for (dep, query) in reqs:
+        result.add (dep, graph.effectiveRequirement(pkg, dep, query),
+                    source & " feature " & feature,
+                    rel.reqsByFeatures.getOrDefault(dep).toSeq(), query)
+
+proc requirementDescription(req: RequiredDependency): string =
+  result = req.source & " requires " & req.url.projectName & " " & $req.requestedQuery
+  if $req.query != $req.requestedQuery:
+    result.add " (using root pin " & $req.query & ")"
+
+proc loadedVersionSummary(graph: DepGraph; url: PkgUrl): string =
+  if url notin graph.pkgs:
+    return "package is not loaded"
+  let pkg = graph.pkgs[url]
+  if pkg.state == Error:
+    return "package could not be loaded: " & $pkg.errors
+  var versions: seq[string]
+  for ver, rel in pkg.validVersions():
+    versions.add $ver
+  versions.sort()
+  if versions.len == 0:
+    return "no usable releases are loaded"
+  result = "loaded releases: " & versions[0 ..< min(versions.len, 5)].join(", ")
+  if versions.len > 5:
+    result.add " (and " & $(versions.len - 5) & " more)"
+
+proc findDependencyConflict*(graph: DepGraph): seq[string] =
+  ## Explains a conflict among loaded candidates reachable from the root.
+  ## Only mandatory requirements restrict choices. Alternative releases and
+  ## lazy dependencies remain possible until they can safely be ruled out.
+  ## Deferred metadata may still introduce candidates before solve reports it.
+  if graph.root.isNil or graph.root.state != Processed:
+    return
+  var choices: Table[PkgUrl, seq[PackageVersion]]
+  for url, pkg in graph.pkgs:
+    choices[url] = @[]
+    if pkg.state != Error:
+      for ver, rel in pkg.validVersions():
+        choices[url].add ver
+  var required: OrderedTable[PkgUrl, seq[string]]
+  required[graph.root.url] = @[graph.root.url.projectName & " is the root package"]
+  var requestedFeatures: Table[PkgUrl, seq[string]]
+  var expanded: HashSet[string]
+  var changed = true
+  while changed:
+    changed = false
+    for url in required.keys.toSeq():
+      if url in graph.pkgs and graph.pkgs[url].state == LazyDeferred:
+        continue
+      var remaining: seq[PackageVersion]
+      var rejected: seq[string]
+      var conflictUrl = url
+      for ver in choices.getOrDefault(url):
+        let pkg = graph.pkgs[url]
+        var reason: seq[string]
+        for req in requiredDependencies(graph, pkg, ver, pkg.versions[ver],
+                                        requestedFeatures.getOrDefault(url)):
+          if req.url in graph.pkgs and graph.pkgs[req.url].state == LazyDeferred:
+            continue
+          var matches = false
+          for candidate in choices.getOrDefault(req.url):
+            if requirementMatches(req.query, candidate, graph.pkgs[req.url].versions[candidate]):
+              matches = true
+              break
+          if not matches:
+            if choices[url].len == 1:
+              conflictUrl = req.url
+            reason.add requirementDescription(req)
+            reason.add required.getOrDefault(req.url)
+            reason.add req.url.projectName & ": " & loadedVersionSummary(graph, req.url)
+            break
+        if reason.len == 0:
+          remaining.add ver
+        elif rejected.len < 12:
+          for line in reason:
+            rejected.addUnique line
+      if remaining.len == 0:
+        result = @["dependency conflict: no compatible release of " & conflictUrl.projectName]
+        result.add required[url]
+        result.add rejected
+        if rejected.len == 0:
+          result.add loadedVersionSummary(graph, url)
+        return
+      if remaining.len != choices.getOrDefault(url).len:
+        choices[url] = remaining
+        changed = true
+      if remaining.len == 1:
+        let pkg = graph.pkgs[url]
+        let ver = remaining[0]
+        for req in requiredDependencies(graph, pkg, ver, pkg.versions[ver],
+                                        requestedFeatures.getOrDefault(url)):
+          if expanded.containsOrIncl(requirementDescription(req)):
+            continue
+          changed = true
+          required.mgetOrPut(req.url, @[]).addUnique requirementDescription(req)
+          for feature in req.features:
+            requestedFeatures.mgetOrPut(req.url, @[]).addUniqueFeature(feature)
+          if req.url in graph.pkgs and graph.pkgs[req.url].state == LazyDeferred:
+            continue
+          var compatible: seq[PackageVersion]
+          for candidate in choices.getOrDefault(req.url):
+            if requirementMatches(req.query, candidate, graph.pkgs[req.url].versions[candidate]):
+              compatible.add candidate
+          choices[req.url] = compatible
+          if compatible.len == 0:
+            result = @["dependency conflict: no compatible release of " & req.url.projectName]
+            result.add required[req.url]
+            result.add loadedVersionSummary(graph, req.url)
+            return
+
+proc hasSatisfiedFeatureDeps(graph: DepGraph; pkg: Package;
+                            rel: NimbleRelease; featName: string): bool =
+  let declaredFeature = rel.features.findFeature(featName)
+  if declaredFeature.len == 0:
     return false
 
-  let reqs = rel.features[featName]
+  let reqs = rel.features[declaredFeature]
   if reqs.len == 0:
     return true
 
@@ -111,34 +328,35 @@ proc hasSatisfiedFeatureDeps(graph: DepGraph; rel: NimbleRelease; featName: stri
     let depRel = depPkg.activeNimbleRelease()
     if depRel.isNil:
       return false
-    if not requirementMatches(query, depPkg.activeVersion, depRel):
+    if not requirementMatches(graph.effectiveRequirement(pkg, depUrl, query),
+                               depPkg.activeVersion, depRel):
       return false
 
   true
 
 proc collectUnsatisfiedContextFeatures(graph: DepGraph): seq[string] =
-  ## Compare requested `--feature` flags with SAT-selected package features.
-  var requested: seq[string]
-  if allFeaturesRequested():
-    for pkg in allActiveNodes(graph):
-      let rel = pkg.activeNimbleRelease()
-      if rel.isNil:
-        continue
-      for featName in rel.features.keys():
-        requested.addUnique("feature." & pkg.url.projectName & "." & featName)
-  else:
-    requested = context().features.toSeq()
+  ## Compare requested features with SAT-selected package features.
+  var requested = context().features.toSeq()
+  if not graph.root.isNil:
+    let rel = graph.root.activeNimbleRelease()
+    if not rel.isNil:
+      let allRootFeatures = allFeaturesRequested()
+      for feature in rel.features.keys():
+        if allRootFeatures or feature in ["dev", "patch"]:
+          requested.addUnique(FeatureDefinePrefix &
+            graph.root.packageFeatureName(rel) & "." & feature)
   requested.sort()
   for raw in requested:
     let qualified =
-      if raw.startsWith("feature."):
+      if raw.startsWith(FeatureDefinePrefix):
         raw
-      elif not graph.root.isNil:
-        "feature." & graph.root.url.projectName & "." & raw
+      elif not graph.root.isNil and not graph.root.activeNimbleRelease().isNil:
+        FeatureDefinePrefix &
+          graph.root.packageFeatureName(graph.root.activeNimbleRelease()) & "." & raw
       else:
-        "feature." & raw
+        FeatureDefinePrefix & raw
 
-    if not qualified.startsWith("feature."):
+    if not qualified.startsWith(FeatureDefinePrefix):
       continue
 
     let parts = qualified.split(".")
@@ -151,14 +369,16 @@ proc collectUnsatisfiedContextFeatures(graph: DepGraph): seq[string] =
     var declaredInNimble = false
     var featureSatisfied = false
     for pkg in allActiveNodes(graph):
-      if pkg.url.shortName == pkgName or pkg.url.projectName == pkgName:
+      let rel = pkg.activeNimbleRelease()
+      if rel.isNil:
+        continue
+      if pkg.matchesFeaturePackageName(rel, pkgName):
         matchedPkg = true
-        let rel = pkg.activeNimbleRelease()
-        if rel.isNil:
-          continue
-        if featName in rel.features:
+        let declaredFeature = rel.features.findFeature(featName)
+        if declaredFeature.len > 0:
           declaredInNimble = true
-          if featName in pkg.activeFeatures or hasSatisfiedFeatureDeps(graph, rel, featName):
+          if pkg.activeFeatures.containsFeature(declaredFeature) or
+              hasSatisfiedFeatureDeps(graph, pkg, rel, declaredFeature):
             featureSatisfied = true
             break
 
@@ -168,18 +388,33 @@ proc collectUnsatisfiedContextFeatures(graph: DepGraph): seq[string] =
     elif declaredInNimble and not featureSatisfied:
       result.add qualified
 
-proc addVersionConstraints(b: var Builder; graph: var DepGraph, pkg: Package) =
-  var anyReleaseSatisfied = false
+proc trackNoVersionsFound(issues: NoVersionIssues; issue: string) =
+  if issue notin issues.seen:
+    issues.seen.incl issue
+    issues.messages.add issue
+
+proc addVersionConstraints(
+    b: var Builder;
+    graph: var DepGraph;
+    pkg: Package;
+    issues: NoVersionIssues
+) =
+  var hasValidRelease = false
 
   proc checkDeps(graph: var DepGraph, ver: PackageVersion, reqs: seq[(PkgUrl, VersionInterval)]): tuple[allDepsCompatible: bool, unmatchedDeps: seq[string]] =
     result.allDepsCompatible = true
 
     # First check if all dependencies can be satisfied
-    for dep, query in items(reqs):
+    for dep, requestedQuery in items(reqs):
+      let query = graph.effectiveRequirement(pkg, dep, requestedQuery)
       if dep notin graph.pkgs:
         debug pkg.url.projectName, "checking dependency for ", $ver, "not found:", $dep
         result.allDepsCompatible = false
         result.unmatchedDeps.add($dep.projectName & " " & $query & " (not found)")
+        issues.trackNoVersionsFound(
+          pkg.url.projectName & ": no versions matched requirements for the dependency: " &
+          $dep.projectName & " " & $query & " (not found)"
+        )
         continue
       debug pkg.url.projectName, "checking dependency for ", $ver, ":", $dep.projectName, "query:", $query
       let depNode = graph.pkgs[dep]
@@ -200,25 +435,25 @@ proc addVersionConstraints(b: var Builder; graph: var DepGraph, pkg: Package) =
       if not hasCompatible:
         result.allDepsCompatible = false
         result.unmatchedDeps.add($dep.projectName & " " & $query)
-        warn pkg.url.projectName, "no versions matched requirements for the dependency:", $dep.projectName
+        issues.trackNoVersionsFound(
+          pkg.url.projectName & ": no versions matched requirements for the dependency: " &
+          $dep.projectName & " " & $query
+        )
       else:
         debug pkg.url.projectName, "a compatible version matched requirements for the dependency version:", $depNode.url.projectName
 
   for ver, rel in validVersions(pkg):
+    hasValidRelease = true
     let depCheck = checkDeps(graph, ver, rel.requirements)
 
     # If any dependency can't be satisfied, make this version unsatisfiable
     if not depCheck.allDepsCompatible:
-      warn pkg.url.projectName, "all requirements needed for nimble release:", $ver, "were not able to be satisfied:", $rel.requirements.mapIt(it[0].projectName & " " & $it[1]).join("; ")
-      if depCheck.unmatchedDeps.len > 0:
-        warn pkg.url.projectName, "deps with no matching releases:", depCheck.unmatchedDeps.join("; ")
       b.addNegated(ver.vid)
       continue
 
-    anyReleaseSatisfied = true
-
     # Add implications for each dependency
-    for dep, query in items(rel.requirements):
+    for dep, requestedQuery in items(rel.requirements):
+      let query = graph.effectiveRequirement(pkg, dep, requestedQuery)
       if dep notin graph.pkgs:
         info pkg.url.projectName, "requirement depdendency not found:", $dep.projectName, "query:", $query
         continue
@@ -241,8 +476,9 @@ proc addVersionConstraints(b: var Builder; graph: var DepGraph, pkg: Package) =
         if depMatches:
           compatibleVersions.add(depVer.vid)
         for feature in flags:
-          if feature in nimbleRelease.features:
-            let featureVarId = nimbleRelease.featureVars[feature]
+          let declaredFeature = nimbleRelease.features.findFeature(feature)
+          if declaredFeature.len > 0:
+            let featureVarId = nimbleRelease.featureVars[declaredFeature]
             featureVersions.mgetOrPut(depVer.vid, @[]).add(featureVarId)
 
       # Add implication: if this version is selected, one of its compatible deps must be selected
@@ -254,15 +490,30 @@ proc addVersionConstraints(b: var Builder; graph: var DepGraph, pkg: Package) =
     for feature, reqs in rel.features:
       let featureVarId = rel.featureVars[feature]
       let featDepCheck = checkDeps(graph, ver, reqs)
-      let qualifiedFeature = "feature." & pkg.url.projectName & "." & feature
+      let qualifiedFeature = FeatureDefinePrefix & pkg.url.projectName & "." & feature
 
       debug pkg.url.projectName, "checking feature dep:", $feature, "query:", $reqs, "compat versions:", $featDepCheck.allDepsCompatible
       if not featDepCheck.allDepsCompatible:
-        warn pkg.url.projectName, "all requirements needed for feature:", qualifiedFeature, "were not able to be satisfied:", $reqs.mapIt(it[0].projectName & " " & $it[1]).join("; "), "deps with no matching releases:", featDepCheck.unmatchedDeps.join("; ")
+        issues.trackNoVersionsFound(
+          pkg.url.projectName & ": all requirements needed for feature " &
+          qualifiedFeature & " were not able to be satisfied: " &
+          $reqs.mapIt(it[0].projectName & " " & $it[1]).join("; ") &
+          "; deps with no matching releases: " &
+          featDepCheck.unmatchedDeps.join("; ")
+        )
         b.addNegated(featureVarId)
         continue
 
-      for dep, query in items(reqs):
+      if hasContextFeature(pkg, rel, feature):
+        # A requested feature must be selected whenever this package version
+        # is selected. This preserves separate feature variables when
+        # several requested features share a dependency.
+        withOpenBr(b, OrForm):
+          b.addNegated(ver.vid)
+          b.add(featureVarId)
+
+      for dep, requestedQuery in items(reqs):
+        let query = graph.effectiveRequirement(pkg, dep, requestedQuery)
         if dep notin graph.pkgs:
           info pkg.url.projectName, "feature depdendency not found:", $dep.projectName, "query:", $query
           continue
@@ -283,104 +534,115 @@ proc addVersionConstraints(b: var Builder; graph: var DepGraph, pkg: Package) =
           b.addNegated(featureVarId) # not this feature
           b.addCompatibleVersionChoice(compatibleVersions)
           debug pkg.url.projectName, "added compatVer feature dep variables:", $compatibleVersions.mapIt($it).join(", ")
-        
-        # Add implictations for globally set features
-        if hasContextFeature(pkg, feature):
-          debug pkg.url.projectName, "checking global feature:", $feature, "in version:", $ver, "context().features:", $context().features.toSeq().mapIt($it).join(", ")
-          var featureVersions: Table[VarId, seq[VarId]]
-          for depVer, nimbleRelease in depNode.validVersions():
-            trace pkg.url.projectName, "checking global feature dependency:", depNode.url.projectName, "version:", $depVer
-            if feature in nimbleRelease.features:
-              let featureVarId = nimbleRelease.featureVars[feature]
-              featureVersions.mgetOrPut(depVer.vid, @[]).add(featureVarId)
 
-          # Add implication: if this version is selected, one of its compatible deps must be selected
-          if true:
-            withOpenBr(b, OrForm):
-              b.addNegated(ver.vid)  # not this version
-              b.addCompatibleVersionChoice(compatibleVersions, featureVersions)
+  if not hasValidRelease:
+    issues.trackNoVersionsFound(
+      pkg.url.projectName & ": no versions satisfied for this package: " & $pkg.url
+    )
 
-  if not anyReleaseSatisfied:
-    warn pkg.url.projectName, "no versions satisfied for this package:", $pkg.url
+proc reportNoVersionsFound(form: Form) =
+  var issues = form.noVersionsFound
+  issues.sort()
+  for idx, issue in issues:
+    if idx < 10:
+      warn "atlas:resolved", issue
+    else:
+      debug "atlas:resolved", issue
+  if issues.len > 10:
+    notice "atlas:resolved", $(issues.len - 10),
+      "more release mismatches; use --verbosity=debug to see them"
 
-proc hasVersionSatisfiableByLoadedDeps(graph: DepGraph; pkg: Package): bool =
-  ## Returns true when at least one normal release can satisfy all currently
-  ## loaded non-lazy dependencies. If false, lazy retry cannot help this pkg.
-  for ver, rel in validVersions(pkg):
-    var allDepsCompatible = true
+proc reportRootRequirements(graph: DepGraph) =
+  if not graph.root.isNil:
+    var requirements: seq[string]
+    for ver, rel in graph.root.validVersions():
+      for req in requiredDependencies(graph, graph.root, ver, rel):
+        var matches: seq[string]
+        if req.url in graph.pkgs:
+          for candidate, depRel in graph.pkgs[req.url].validVersions():
+            if requirementMatches(req.query, candidate, depRel):
+              matches.add $candidate
+        matches.sort()
+        let candidates =
+          if matches.len == 0: "no matching loaded releases"
+          elif matches.len <= 3: matches.join(", ")
+          else: matches[0..2].join(", ") & " (and " & $(matches.len - 3) & " more)"
+        requirements.add requirementDescription(req) & "; matches: " & candidates
+    requirements.sort()
+    notice "atlas:resolved", "root requirements and matching loaded releases:"
+    for requirement in requirements:
+      notice "atlas:resolved", requirement
 
-    for dep, query in items(rel.requirements):
-      if dep notin graph.pkgs:
-        allDepsCompatible = false
-        break
+proc collectLazyDependenciesForRetry(graph: DepGraph): seq[Package] =
+  ## Discover metadata through individual release requirements, not through the
+  ## union of every loaded package's history. This is conservative reachability,
+  ## not a SAT decision: a deferred manifest may introduce new explicit commits.
+  if graph.root.isNil:
+    return
+  var deferred: HashSet[PkgUrl]
+  for rootVer, rootRel in graph.root.validVersions():
+    var pending = requiredDependencies(graph, graph.root, rootVer, rootRel)
+    var rootQueries: Table[PkgUrl, seq[VersionInterval]]
+    var rootFeatures: Table[PkgUrl, seq[string]]
+    for req in pending:
+      rootQueries.mgetOrPut(req.url, @[]).add req.query
+      for feature in req.features:
+        rootFeatures.mgetOrPut(req.url, @[]).addUniqueFeature(feature)
 
-      let depNode = graph.pkgs[dep]
-      if depNode.state == LazyDeferred:
+    # Keep root alternatives separate. Likewise, two incoming requests may
+    # reach different releases: do not intersect those requests globally.
+    var expanded: HashSet[VarId]
+    var requestedFeatures: Table[VarId, seq[string]]
+    var next = 0
+    while next < pending.len:
+      let req = pending[next]
+      inc next
+      if req.url notin graph.pkgs:
         continue
-
-      var hasCompatible = false
-      for depVer, depRel in depNode.validVersions():
-        if requirementMatches(query, depVer, depRel):
-          hasCompatible = true
-          break
-
-      if not hasCompatible:
-        allDepsCompatible = false
-        break
-
-    if allDepsCompatible:
-      return true
-
-  false
-
-proc collectHardUnsatNonLazyPackages(graph: DepGraph): seq[string] =
-  ## Only retry lazy deferred packages when they could change SAT.
-  ## If already-loaded non-lazy packages have no satisfiable versions, lazy
-  ## retry cannot fix the conflict and should be skipped.
-  for pkg in graph.pkgs.values():
-    if pkg.state == LazyDeferred or pkg.versions.len == 0:
-      continue
-    if not hasVersionSatisfiableByLoadedDeps(graph, pkg):
-      result.add(pkg.url.projectName)
-
-proc collectLazyDeferredPackagesForUnsatRetry(graph: DepGraph): seq[Package] =
-  ## If SAT fails, collect lazy deferred packages that are reachable from the
-  ## currently loaded graph and could change satisfiability on one retry pass.
-  var lazyDeferUrls: HashSet[PkgUrl]
-
-  template includeLazyDeps(reqs: untyped, reason: string) =
-    for req in reqs:
-      let depUrl = req[0]
-      if depUrl in graph.pkgs and graph.pkgs[depUrl].state == LazyDeferred:
-        if not lazyDeferUrls.containsOrIncl(depUrl):
-          result.add graph.pkgs[depUrl]
-          debug graph.pkgs[depUrl].url.projectName, "lazy deferred package selected for load after UNSAT:", reason
-
-  for pkg in graph.pkgs.values():
-    if pkg.state == LazyDeferred:
-      continue
-
-    var hasSpecialVersions = false
-    for ver, rel in validVersions(pkg):
-      let verStr = ver.version().string
-      if verStr.len > 1 and verStr[0] == '#':
-        hasSpecialVersions = true
-        break
-
-    for ver, rel in validVersions(pkg):
-      if hasSpecialVersions:
-        let verStr = ver.version().string
-        if verStr.len <= 1 or verStr[0] != '#':
+      let pkg = graph.pkgs[req.url]
+      if pkg.state == LazyDeferred:
+        if not deferred.containsOrIncl(req.url):
+          result.add pkg
+        continue
+      if pkg.state == Error:
+        continue
+      for ver, rel in pkg.validVersions():
+        if not requirementMatches(req.query, ver, rel):
           continue
+        var compatible = true
+        for query in rootQueries.getOrDefault(req.url):
+          if not requirementMatches(query, ver, rel):
+            compatible = false
+            break
+        if not compatible:
+          continue
+        var changed = not expanded.containsOrIncl(ver.vid)
+        # These feature demands only discover metadata. They do not activate
+        # features or change the guarded requirements in the SAT formula.
+        for feature in req.features & rootFeatures.getOrDefault(req.url):
+          if not requestedFeatures.getOrDefault(ver.vid).containsFeature(feature):
+            requestedFeatures.mgetOrPut(ver.vid, @[]).addUniqueFeature(feature)
+            changed = true
+        if changed:
+          pending.add requiredDependencies(graph, pkg, ver, rel,
+            requestedFeatures.getOrDefault(ver.vid))
 
-      includeLazyDeps(rel.requirements, $pkg.url.projectName & ":" & $ver)
-      for feature, reqs in rel.features:
-        if hasContextFeature(pkg, feature):
-          includeLazyDeps(reqs, $pkg.url.projectName & ":" & feature)
+proc retryDeferredDependencies(graph: DepGraph; rerun: var bool): bool =
+  let lazyDeps = collectLazyDependenciesForRetry(graph)
+  if lazyDeps.len == 0:
+    return false
+  notice "atlas:resolved", "retrying resolution after conflict; loading reachable deferred packages:",
+    lazyDeps.mapIt(it.url.projectName).join(", ")
+  for pkg in lazyDeps:
+    pkg.state = DoLoad
+    pkg.versions.clear()
+  rerun = true
+  result = true
 
 proc toFormular*(graph: var DepGraph; algo: ResolutionAlgorithm): Form =
   result = Form()
   var b = Builder()
+  let issues = NoVersionIssues(seen: initHashSet[string]())
 
   withOpenBr(b, AndForm):
 
@@ -441,13 +703,19 @@ proc toFormular*(graph: var DepGraph; algo: ResolutionAlgorithm): Form =
     # This simpler deps loop was copied from Nimble after it was first ported from Atlas :)
     # It appears to acheive the same results, but it's a lot simpler
     for pkg in graph.pkgs.mvalues():
-      b.addVersionConstraints(graph, pkg)
+      b.addVersionConstraints(graph, pkg, issues)
 
   result.formula = toForm(b)
+  result.noVersionsFound = issues.messages
 
+
+proc formatVersionSelection*(pkg: Package; version: PackageVersion): string =
+  result = "(" & pkg.url.projectName & ", " & $version & ")"
+  if version.vtag.isPinned:
+    result.add " [pinned]"
 
 proc toString(info: SatVarInfo): string =
-  "(" & info.pkg.url.projectName & ", " & $info.version & ")"
+  formatVersionSelection(info.pkg, info.version)
 
 proc debugFormular*(graph: var DepGraph; form: Form; solution: Solution) =
   echo "FORM:\n\t", form.formula
@@ -491,8 +759,9 @@ proc chooseDuplicatePackage(graph: DepGraph; name: string; dupePkgs: seq[Package
         return true
 
     for feature in graph.root.activeFeatures:
-      if feature in rel.features:
-        for (depUrl, _) in rel.features[feature]:
+      let declaredFeature = rel.features.findFeature(feature)
+      if declaredFeature.len > 0:
+        for (depUrl, _) in rel.features[declaredFeature]:
           if depUrl == url:
             return true
 
@@ -618,9 +887,7 @@ proc printVersionSelections(graph: DepGraph, solution: Solution, form: Form) =
             selections.add((item.pkg.url.projectName, "[ ] " & toString item))
         else:
           selections.add((pkg.url.projectName, "[!] " & "(" & $rel.status & "; pkg: " & pkg.url.projectName & ", " & $ver & ")"))
-  var longestPkgName = 0
-  for (pkg, str) in selections:
-    longestPkgName = max(longestPkgName, pkg.len)
+  selections.sort(proc (a, b: (string, string)): int = cmpIgnoreCase(a[0], b[0]))
   for (pkg, str) in selections:
     notice "atlas:resolved", str
   notice "atlas:resolved", "end of selection"
@@ -630,6 +897,18 @@ proc solve*(graph: var DepGraph; form: Form, rerun: var bool) =
     pkg.activeVersion = nil
     pkg.activeFeatures = @[]
     pkg.active = false
+
+  let conflict = findDependencyConflict(graph)
+  if conflict.len > 0:
+    # This conflict is over currently loaded candidates. A reachable deferred
+    # manifest may introduce another explicit commit before we can reject it.
+    if retryDeferredDependencies(graph, rerun):
+      return
+    error project(), conflict[0]
+    for line in conflict[1..^1]:
+      warn "atlas:resolved", line
+    notice "atlas:resolved", "check the requirements above in the listed packages' Nimble files; SAT was not run"
+    return
 
   let maxVar = form.idgen
   if DumpGraphs in context().flags:
@@ -657,7 +936,7 @@ proc solve*(graph: var DepGraph; form: Form, rerun: var bool) =
         assert not mapInfo.release.isNil, "too bad: " & $pkg.url
         pkg.activeVersion = mapInfo.version
         if mapInfo.feature.len > 0:
-          pkg.activeFeatures.add(mapInfo.feature)
+          pkg.activeFeatures.addUniqueFeature(mapInfo.feature)
           debug pkg.url.projectName, "package satisfiable", "feature: ", mapInfo.feature
         else:
           debug pkg.url.projectName, "package satisfiable"
@@ -683,7 +962,7 @@ proc solve*(graph: var DepGraph; form: Form, rerun: var bool) =
 
       for feature, reqs in rel.features:
         var isFeatureEnabled = false
-        if hasContextFeature(pkg, feature):
+        if hasContextFeature(pkg, rel, feature):
           isFeatureEnabled = true
         elif feature in rel.featureVars and solution.isTrue(rel.featureVars[feature]):
           isFeatureEnabled = true
@@ -700,6 +979,8 @@ proc solve*(graph: var DepGraph; form: Form, rerun: var bool) =
       rerun = true
       return
 
+    graph.activateRequiredDependencyFeatures()
+
     if ListVersions in context().flags and ListVersionsOff notin context().flags:
       printVersionSelections(graph, solution, form)
 
@@ -712,30 +993,16 @@ proc solve*(graph: var DepGraph; form: Form, rerun: var bool) =
     if notFoundCount > 0:
       return
 
-    let hardUnsatPkgs = collectHardUnsatNonLazyPackages(graph)
+    # Deferred manifests can introduce explicit commits on already-loaded
+    # packages, expanding their candidate sets. Retry only metadata reachable
+    # through matching release-specific edges, never arbitrary loaded history.
+    if retryDeferredDependencies(graph, rerun):
+      return
 
-    if hardUnsatPkgs.len == 0:
-      let lazyDefersNeeded = collectLazyDeferredPackagesForUnsatRetry(graph)
-
-      if lazyDefersNeeded.len > 0:
-        notice "atlas:resolved", "rerunning SAT after conflict; loading lazy deferred packages:", lazyDefersNeeded.mapIt(it.url.projectName).join(", ")
-        for pkg in lazyDefersNeeded:
-          pkg.state = DoLoad
-          pkg.versions.clear()
-        rerun = true
-        return
-    else:
-      error "atlas:resolved", "not retrying lazy deferred packages; non-lazy dependencies are unsatisfiable for:", hardUnsatPkgs.join(", ")
-
-    error project(), "version conflict; for more information use --showGraph"
-    for pkg in mvalues(graph.pkgs):
-      var usedVersionCount = 0
-      for (ver, rel) in validVersions(pkg):
-        if solution.isTrue(ver.vid): inc usedVersionCount
-      if usedVersionCount > 1:
-        for (ver, rel) in validVersions(pkg):
-          if solution.isTrue(ver.vid):
-            error pkg.url.projectName, string(ver.version()) & " required"
+    error project(), "dependency conflict: no combination satisfies all required versions and features"
+    reportRootRequirements(graph)
+    reportNoVersionsFound(form)
+    notice "atlas:resolved", "use --showGraph to inspect transitive requirements, or --verbosity=debug for release details"
 
   if DumpGraphs in context().flags:
     info "atlas:graph", "dumping graph after solving"
@@ -798,7 +1065,7 @@ proc activateGraph*(graph: DepGraph): tuple[paths: seq[CfgPath], features: seq[s
         let pkgUri = pkg.url.cloneUri()
         if pkgUri.scheme notin ["file", "link", "atlas"]:
           discard gitops.ensureCanonicalOrigin(pkg.ondisk, pkgUri)
-        notice pkg.url.projectName, "Checked out to:", $pkg.activeVersion.commit().short(), "at:", pkg.ondisk.relativeToWorkspace()
+        info pkg.url.projectName, "Checked out to:", $pkg.activeVersion.commit().short(), "at:", pkg.ondisk.relativeToWorkspace()
         discard checkoutGitCommitFull(pkg.ondisk, pkg.activeVersion.commit())
 
   let unsatisfiedFeatures = collectUnsatisfiedContextFeatures(graph)
@@ -809,18 +1076,11 @@ proc activateGraph*(graph: DepGraph): tuple[paths: seq[CfgPath], features: seq[s
     notice "atlas:graph", "Running build steps"
     runBuildSteps(graph)
 
-  notice "atlas:graph", "Wrote nim.cfg!"
-
   # Add feature defines for --feature:FOO flags (root project features without prefix)
   for feature in context().features:
-    if feature.startsWith("feature."):
-      # Already in full format: feature.$PKG.$FEATURE
-      result.features.addUnique feature
-    else:
-      # Short format: FOO -> feature.$ROOT.FOO
-      result.features.addUnique "feature." & graph.root.url.projectName & "." & feature
+    result.features.addUniqueFeature graph.canonicalFeatureDefine(feature)
 
-  # Apply global feature flags to activeFeatures for introspection/tests.
+  # Record requested features for introspection and compiler defines.
   for pkg in graph.pkgs.values():
     if not pkg.active:
       continue
@@ -828,19 +1088,24 @@ proc activateGraph*(graph: DepGraph): tuple[paths: seq[CfgPath], features: seq[s
     if rel.isNil:
       continue
     for featName in rel.features.keys():
-      if hasContextFeature(pkg, featName) and hasSatisfiedFeatureDeps(graph, rel, featName):
-        pkg.activeFeatures.addUnique(featName)
+      if hasContextFeature(pkg, rel, featName) and
+          hasSatisfiedFeatureDeps(graph, pkg, rel, featName):
+        pkg.activeFeatures.addUniqueFeature(featName)
 
   if not graph.root.isNil and graph.root.active:
+    let rel = graph.root.activeNimbleRelease()
     for feature in graph.root.activeFeatures:
-      result.features.addUnique "feature." & graph.root.url.projectName & "." & feature
+      result.features.addUniqueFeature FeatureDefinePrefix &
+        graph.root.packageFeatureName(rel) & "." & feature
 
   for pkg in allActiveNodes(graph):
     if pkg.isRoot: continue
     trace pkg.url.projectName, "adding CfgPath:", $relativeToWorkspace(toDestDir(graph, pkg) / getCfgPath(graph, pkg).Path)
     result.paths.add CfgPath(toDestDir(graph, pkg) / getCfgPath(graph, pkg).Path)
+    let rel = pkg.activeNimbleRelease()
     for feature in pkg.activeFeatures:
-      result.features.addUnique "feature." & pkg.url.shortName & "." & feature
+      result.features.addUniqueFeature FeatureDefinePrefix &
+        pkg.packageFeatureName(rel) & "." & feature
 
   result.paths.sort(proc (a, b: CfgPath): int =
     cmp(a.string, b.string)

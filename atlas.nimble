@@ -1,12 +1,13 @@
 # Package
-version = "0.14.5"
+version = "0.17.1"
 author = "Araq"
 description = "Atlas is a simple package cloner tool. It manages an isolated project."
 license = "MIT"
 srcDir = "src"
 skipDirs = @["doc"]
 binDir = "bin"
-bin = @["atlas"]
+bin = @["atlas", "atlasrun"]
+namedBin = {"atlasrun": "atlas-run"}.toTable
 
 # Dependencies
 

@@ -6,7 +6,7 @@
 #    distribution, for details about the copyright.
 #
 
-import std / [os, uri, paths, files, tables, sets]
+import std / [os, uri, paths, files, tables, sets, strutils]
 import versions, parse_requires, compiledpatterns, reporters
 
 export reporters
@@ -17,14 +17,20 @@ const
 
 const
   AtlasProjectConfig = Path"atlas.config"
-  DefaultPackagesSubDir* = Path"_packages"
+  DefaultPackagesSubDir* = Path".packages"
   DefaultCachesSubDir* = Path".cache"
   DefaultNimbleCachesSubDir* = Path"_nimbles"
-  DefaultParallelCloneWorkers* = 3
+  DefaultParallelCloneWorkers* = 6
+  FeatureDefinePrefix* = "features."
+  LegacyFeatureDefinePrefix* = "feature."
 
 
 type
   CfgPath* = distinct string # put into a config `--path:"../x"`
+
+  NimEnvConfig* = object
+    ## The source revision used to build a Nim environment.
+    url*, gitRef*, sha*: string
 
   SemVerField* = enum
     major, minor, patch
@@ -36,6 +42,9 @@ type
     KeepCommits
     CfgHere
     KeepNimEnv
+    BinaryNimEnv
+    SourceNimEnv
+    GitHubPath
     KeepWorkspace
     ShowGraph
     AutoEnv
@@ -59,6 +68,7 @@ type
     KeepFeatures
     AllFeatures
     TreeView
+    UnlinkOnly
     IncludeTagsAndNimbleCommits # include nimble commits and tags in the solver
     NimbleCommitsMax # takes the newest commit for each version
 
@@ -75,6 +85,7 @@ type
     overridesFile*: Path
     pluginsFile*: Path
     proxy*: Uri
+    nimEnvs*: Table[string, NimEnvConfig]
     parallelCloneWorkers*: int = DefaultParallelCloneWorkers
     features*: HashSet[string]
 
@@ -118,17 +129,55 @@ proc allFeaturesRequested*(): bool =
   initAtlasContext()
   AllFeatures in atlasContext.flags
 
-proc hasRequestedFeature*(pkgShortName, pkgProjectName, feature: string): bool =
+func sameFeature*(a, b: string): bool {.inline.} =
+  ## Feature names follow Nim's style-insensitive conditional-symbol semantics.
+  cmpIgnoreStyle(a, b) == 0
+
+proc findFeature*[T](features: Table[string, T]; name: string): string =
+  ## Returns the declared spelling of `name`, or an empty string when missing.
+  for declaredName in features.keys():
+    if sameFeature(declaredName, name):
+      return declaredName
+
+proc containsFeature*(features: HashSet[string]; name: string): bool =
+  for feature in features:
+    if sameFeature(feature, name):
+      return true
+
+proc containsFeature*(features: openArray[string]; name: string): bool =
+  for feature in features:
+    if sameFeature(feature, name):
+      return true
+
+proc addUniqueFeature*(features: var seq[string]; feature: string) =
+  if not features.containsFeature(feature):
+    features.add feature
+
+func featurePackageName*(declaredName, fallbackName: string): string =
+  ## Returns the Nimble package name used in compiler feature symbols.
+  if declaredName.len > 0: declaredName
+  else: fallbackName
+
+proc hasRequestedFeature*(pkgShortName, pkgProjectName, pkgDeclaredName,
+                          pkgName, feature: string; isRoot: bool): bool =
   initAtlasContext()
-  if AllFeatures in atlasContext.flags:
+  if isRoot and (AllFeatures in atlasContext.flags or feature in ["dev", "patch"]):
     return true
-  if feature in atlasContext.features:
+  if isRoot and atlasContext.features.containsFeature(feature):
     return true
-  let scopedByShortName = "feature." & pkgShortName & "." & feature
-  let scopedByProjectName = "feature." & pkgProjectName & "." & feature
-  result =
-    scopedByShortName in atlasContext.features or
-    scopedByProjectName in atlasContext.features
+  for candidate in [pkgShortName, pkgProjectName, pkgDeclaredName, pkgName]:
+    if candidate.len > 0 and atlasContext.features.containsFeature(
+        FeatureDefinePrefix & candidate & "." & feature):
+      return true
+
+proc hasRequestedFeature*(pkgShortName, pkgProjectName, pkgDeclaredName,
+                          feature: string; isRoot: bool): bool =
+  hasRequestedFeature(pkgShortName, pkgProjectName, pkgDeclaredName, "",
+                      feature, isRoot)
+
+proc hasRequestedFeature*(pkgShortName, pkgProjectName, feature: string): bool =
+  ## Compatibility overload for callers without release metadata.
+  hasRequestedFeature(pkgShortName, pkgProjectName, "", feature, false)
 
 proc packagesDirectory*(): Path =
   depsDir() / DefaultPackagesSubDir

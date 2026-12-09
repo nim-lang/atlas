@@ -50,7 +50,7 @@ jobs:
           git config --global user.name "atlasbot"
 
       - name: Checkout atlas
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           path: atlas
           submodules: false
@@ -58,7 +58,7 @@ jobs:
       - name: Restore MinGW-W64 (Windows) from cache
         if: runner.os == 'Windows'
         id: windows-mingw-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: external/mingw-${{ matrix.target.cpu }}
           key: 'mingw-${{ matrix.target.cpu }}'
@@ -66,7 +66,7 @@ jobs:
       - name: Restore Nim DLLs dependencies (Windows) from cache
         if: runner.os == 'Windows'
         id: windows-dlls-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: external/dlls-${{ matrix.target.cpu }}
           key: 'dlls-${{ matrix.target.cpu }}'
@@ -122,6 +122,8 @@ jobs:
       - name: Install SAT
         run: |
           git clone https://github.com/nim-lang/sat.git
+          cd atlas
+          nimble -y develop --add:../sat
 
       - name: Run tests
         run: |
@@ -136,7 +138,7 @@ jobs:
       - name: Test install with Nimble
         run: |
           cd atlas
-          nimble install -y
+          nimble install -n --offline
 
       - name: Test install.sh
         if: runner.os == 'Linux' || runner.os == 'macOS'
@@ -148,4 +150,6 @@ jobs:
           export ATLAS_REF=""
           "${GITHUB_WORKSPACE}/atlas/install.sh"
           test -x "$INSTALL_DIR/atlas"
+          test -x "$INSTALL_DIR/atlas-run"
           "$INSTALL_DIR/atlas" --version
+          "$INSTALL_DIR/atlas-run" --version

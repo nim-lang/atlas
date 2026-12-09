@@ -31,6 +31,7 @@ Commands:
   use <url|pkgname>     add package and its dependencies to the project
                         and patch the project's Nimble file
   install               use the nimble file to setup the project's dependencies
+    --update, -u        update dependency repositories before solving
   update [filter]       update every dependency that matches the filter
                         whether by name or URL. All dependencies are updated
                         if no filter is given.
@@ -38,6 +39,8 @@ Commands:
                         search for package that contains the given keywords
   link <path>           link an existing project into the current project
                         to share its dependencies
+  unlink <package>      remove a linked package and its linked dependencies
+    --only              leave child dependencies linked
   tag [major|minor|patch|<semver>|a..z]
                         add and push a new tag, input must be one of:
                         ['major'|'minor'|'patch'] or a SemVer tag like ['1.0.3']
@@ -50,7 +53,13 @@ Commands:
   changed [atlas.lock]  list any packages that differ from the lock file
   outdated              list the packages that are outdated
   deps                  list the currently selected dependencies
-  env <nimversion>      setup a Nim virtual environment
+    --tree              show dependencies as a tree
+  env <env-name>        setup a Nim virtual environment
+    --binary            require a prebuilt Nim release
+    --source            build Nim from source
+    --git-ref=ref       build this Git branch, tag, or commit from source
+    --git-url=url       use this Nim Git repository with --git-ref
+    --github-path       add Nim's bin directory to $GITHUB_PATH
 
 Options:
   --help, -h            show this help
@@ -62,7 +71,7 @@ Options:
                         for project specific use: `<project>.<feature>`
                         (note always be passed when you want to use features)
   --features=<list>     enables one or more features separated by commas or spaces
-  --allFeatures         enables every declared feature
+  --allFeatures         enables every feature declared by the root package
   --keepFeatures, -k    reuse feature defines from the current nim.cfg
   --resolver=minver|semver|maxver
                         which resolution algorithm to use, default is semver
@@ -73,8 +82,6 @@ Options:
   --dumpformular        dump SAT formula for debugging
   --dumpgraphs          dump dependency graphs for debugging
   --showGraph           show the dependency graph
-  --tree                show `atlas deps` output as a dependency tree
-  --update              for `install`, update dependency repos before solving
   --noexec              do not perform any action that may run arbitrary code
   --autoenv             detect the minimal Nim $version and setup a
                         corresponding Nim virtual environment
@@ -82,7 +89,8 @@ Options:
   --no-lazy-deps        disable lazy dependency loading and use eager loading
                         for all transitive dependencies during SAT solving
   --parallel[=count], -t[=count]
-                        clone dependency repositories in parallel, default count is 3
+                        clone dependency repositories in parallel, default count is 6
+  --no-thread, -T       clone dependency repositories sequentially
   --proxy=url           use the given proxy URL for all git operations
   --dumbProxy           use a dumb proxy without smart git protocol
   --packagesRepo        use the nim-lang/packages git repo (legacy behavior)
@@ -97,11 +105,13 @@ Options:
 proc writeHelp(code = 2) =
   stdout.write(Usage)
   stdout.flushFile()
+  atlasWriteResultFooter(code == 0)
   quit(code)
 
 proc writeVersion() =
   stdout.write("version: " & AtlasVersion & "\n")
   stdout.flushFile()
+  atlasWriteResultFooter(true)
   quit(0)
 
 proc parseParallelCloneWorkers(value: string): int =
@@ -114,16 +124,22 @@ proc parseParallelCloneWorkers(value: string): int =
   if result < 1:
     writeHelp()
 
+type
+  EnvOptions = object
+    gitRef, gitUrl: string
+
 proc addRequestedFeature(rawFeature: string) =
   # Package-scoped features use `<pkg>.<feature>` and are normalized to
-  # `feature.<pkg>.<feature>` internally for nim.cfg defines.
+  # `features.<pkg>.<feature>` internally for nim.cfg defines.
   let raw = rawFeature.strip().toLowerAscii()
   if raw.len == 0:
     writeHelp()
-  elif raw.startsWith("feature."):
+  elif raw.startsWith(FeatureDefinePrefix):
     context().features.incl raw
+  elif raw.startsWith(LegacyFeatureDefinePrefix):
+    context().features.incl FeatureDefinePrefix & raw[LegacyFeatureDefinePrefix.len..^1]
   elif '.' in raw:
-    context().features.incl "feature." & raw
+    context().features.incl FeatureDefinePrefix & raw
   else:
     # Root-package feature shorthand.
     context().features.incl raw
@@ -138,6 +154,8 @@ proc addRequestedFeatures(rawFeatures: string) =
 proc tag(tag: string) =
   if gitops.getCanonicalUrl(project()).len == 0:
     error "atlas:tag", "Missing canonical remote 'origin'"
+    atlasWriteErrorSummary()
+    atlasWriteResultFooter(false)
     quit(1)
   if tag.len == 1 and tag[0] in {'a'..'z'}:
     # Handle single letter tags
@@ -162,6 +180,8 @@ proc tag(tag: string) =
     pushTag(project(), tag = tag)
   else:
     error "atlas:tag", "Invalid tag format. Must be one of: ['major'|'minor'|'patch'] or a SemVer tag like ['1.0.3'] or a letter ['a'..'z']"
+    atlasWriteErrorSummary()
+    atlasWriteResultFooter(false)
     quit(1)
 
 proc findProjectNimbleFile(writeNimbleFile: bool = false): Path =
@@ -267,8 +287,9 @@ proc activeDirectDependencies(cache: ActivationCache; pkg: ActivatedPackage): se
     if idx >= 0 and not cache.packages[idx].isRoot and not seen.containsOrIncl(idx):
       result.add(cache.packages[idx])
   for feature in pkg.features:
-    if feature in rel.features:
-      for (depUrl, _) in rel.features[feature]:
+    let declaredFeature = rel.features.findFeature(feature)
+    if declaredFeature.len > 0:
+      for (depUrl, _) in rel.features[declaredFeature]:
         let idx = cache.findActivatedPackage(depUrl)
         if idx >= 0 and not cache.packages[idx].isRoot and not seen.containsOrIncl(idx):
           result.add(cache.packages[idx])
@@ -340,12 +361,12 @@ proc updateProgressJob(repoName: string; repoPath: Path): GitProgressJob =
     workingDir: $repoPath
   )
 
-proc afterGraphActions(g: DepGraph) =
+proc afterGraphActions(g: DepGraph; errorsBefore: int) =
   ## perform any actions after the dependency graph has been generated
   ##
   ## this will write the config file, generate the dependency graph, and
   ## setup the Nim environment if the user has requested it
-  if atlasErrors() == 0:
+  if atlasErrors() == errorsBefore:
     writeConfig()
 
   if DumpGraphs in context().flags:
@@ -353,18 +374,18 @@ proc afterGraphActions(g: DepGraph) =
   else:
     removeDepGraphCache()
 
-  if atlasErrors() == 0:
+  if atlasErrors() == errorsBefore:
     writeActivationCache(g)
 
   if ShowGraph in context().flags:
     generateDepGraph g
 
-  if atlasErrors() == 0 and AutoEnv in context().flags:
+  if atlasErrors() == errorsBefore and AutoEnv in context().flags:
     let v = g.bestNimVersion
     if v != Version"":
       setupNimEnv v.string, KeepNimEnv in context().flags
 
-  if NoExec notin context().flags:
+  if atlasErrors() == errorsBefore and NoExec notin context().flags:
     g.runBuildSteps()
 
 proc installDependencies(nc: var NimbleContext; nimbleFile: Path) =
@@ -376,11 +397,23 @@ proc installDependencies(nc: var NimbleContext; nimbleFile: Path) =
   if dir == Path "":
     dir = Path(".").absolutePath
   info pkgname, "installing dependencies"
+  let errorsBefore = atlasErrors()
   let graph = dir.loadWorkspace(nc, AllReleases, onClone=DoClone, doSolve=true)
+  if not graph.root.active or
+      (atlasErrors() > errorsBefore and IgnoreErrors notin context().flags):
+    if DumpGraphs in context().flags:
+      writeDepGraph(graph, debug = true)
+    if ShowGraph in context().flags:
+      generateDepGraph graph
+    return
   let (paths, features) = graph.activateGraph()
+  if atlasErrors() > errorsBefore and IgnoreErrors notin context().flags:
+    return
   let cfgPath = CfgPath project()
   patchNimCfg(paths, cfgPath, features)
-  afterGraphActions graph
+  afterGraphActions(graph, errorsBefore)
+  if atlasErrors() == errorsBefore:
+    notice "atlas:graph", "Wrote nim.cfg!"
 
 proc linkPackage(linkDir, linkedNimble: Path) =
   ## link a project into the current project
@@ -388,6 +421,16 @@ proc linkPackage(linkDir, linkedNimble: Path) =
   ## this will add the linked project's dependencies to the current project's
   ## nimble file and create links to the dependent nimble files in the current
   ## project's deps directory
+
+  # Do this before altering the current project's Nimble file. Older Atlas
+  # versions did not create this cache, so explain how to upgrade the linked
+  # project instead of failing while trying to parse a missing file.
+  let linkedActivationCache = activationCacheFileFor(linkedNimble)
+  if not fileExists($linkedActivationCache):
+    fatal "The linked project has no current activation cache at " &
+      $linkedActivationCache & ". Run `atlas install` in " & $linkDir &
+      " with this version of Atlas, then retry `atlas link`."
+  let lcache = loadActivationCache(linkedNimble)
 
   let linkUri = toPkgUriRaw(parseUri("link://" & $linkedNimble))
   discard context().nameOverrides.addPattern(linkUri.projectName, $linkUri.url)
@@ -407,7 +450,6 @@ proc linkPackage(linkDir, linkedNimble: Path) =
 
   # Load linked project's config to get its deps dir
   info "atlas:link", "linked project dir:", $linkDir
-  let lcache = loadActivationCache(linkedNimble)
 
   # Create links for all nimble files and links in the linked project
   for pkg in lcache.packages:
@@ -424,6 +466,104 @@ proc linkPackage(linkDir, linkedNimble: Path) =
     createNimbleLink(linkPkgUrl, nimble, CfgPath(pkg.srcDir))
 
   installDependencies(nc, nimbleFile)
+
+proc activatedPackageMatches(pkg: ActivatedPackage; name: string): bool =
+  let needle = name.toLowerAscii()
+  result = needle == ($pkg.url).toLowerAscii() or
+    needle == pkg.url.shortName().toLowerAscii() or
+    needle == pkg.url.projectName().toLowerAscii() or
+    needle == pkg.url.fullName().toLowerAscii()
+
+proc findActivatedPackage(cache: ActivationCache; name: string): int =
+  for i, pkg in cache.packages:
+    if not pkg.isRoot and pkg.activatedPackageMatches(name):
+      return i
+  return -1
+
+proc linkedPackageClosure(cache: ActivationCache; packageIndex: int;
+                          only: bool): HashSet[int] =
+  var closure: HashSet[int]
+
+  proc collect(pkg: ActivatedPackage) =
+    let idx = cache.findActivatedPackage($pkg.url)
+    if idx < 0 or closure.containsOrIncl(idx):
+      return
+    if not only:
+      for child in cache.activeDirectDependencies(cache.packages[idx]):
+        collect(child)
+
+  collect(cache.packages[packageIndex])
+  if not only:
+    var retained: HashSet[int]
+
+    proc retain(pkg: ActivatedPackage) =
+      let idx = cache.findActivatedPackage($pkg.url)
+      if idx < 0 or idx == packageIndex or retained.containsOrIncl(idx):
+        return
+      for child in cache.activeDirectDependencies(cache.packages[idx]):
+        retain(child)
+
+    for pkg in cache.packages:
+      if pkg.isRoot:
+        for child in cache.activeDirectDependencies(pkg):
+          retain(child)
+        break
+    for idx in retained:
+      closure.excl(idx)
+  result = closure
+
+proc activationCachePaths(cache: ActivationCache): tuple[
+    paths: seq[CfgPath], features: seq[string]] =
+  for pkg in cache.packages:
+    let packageName = featurePackageName(pkg.name,
+      if pkg.isRoot: pkg.url.projectName else: pkg.url.shortName)
+    if pkg.isRoot:
+      for feature in pkg.features:
+        result.features.addUniqueFeature FeatureDefinePrefix & packageName & "." & feature
+    else:
+      result.paths.add CfgPath(pkg.ondisk / pkg.srcDir)
+      for feature in pkg.features:
+        result.features.addUniqueFeature FeatureDefinePrefix & packageName & "." & feature
+  result.paths.sort(proc (a, b: CfgPath): int = cmp(a.string, b.string))
+
+proc linkFileFor(pkg: ActivatedPackage): Path =
+  result = pkg.url.toLinkPath()
+  if result.len == 0:
+    result = depsDir() / Path(pkg.url.projectName() & ".nimble-link")
+
+proc unlinkPackage(name: string; only: bool = false) =
+  ## Removes a linked package and optionally its cached child dependencies.
+  let nimbleFile = findProjectNimbleFile().absolutePath
+  let cache = loadActivationCache(nimbleFile)
+  let packageIndex = cache.findActivatedPackage(name)
+  if packageIndex < 0:
+    fatal "No active linked package named: " & name
+
+  let removal = cache.linkedPackageClosure(packageIndex, only)
+  let target = cache.packages[packageIndex]
+  if not target.url.isNimbleLink():
+    fatal "Package is not linked: " & name
+  if removeNimbleRequirement(nimbleFile, target.url):
+    info "atlas:unlink", "removed dependency from:", $nimbleFile
+  else:
+    warn "atlas:unlink", "no top-level requirement found for:", target.url.projectName
+
+  var updated: ActivationCache
+  for i, pkg in cache.packages:
+    if i in removal:
+      let linkFile = pkg.linkFileFor()
+      if fileExists($linkFile):
+        removeFile($linkFile)
+      info "atlas:unlink", "unlinked:", pkg.url.projectName
+    else:
+      updated.packages.add(pkg)
+
+  discard context().nameOverrides.removePattern(target.url.projectName)
+  writeConfig()
+  removeDepGraphCache()
+  writeActivationCache(updated)
+  let (paths, features) = updated.activationCachePaths()
+  patchNimCfg(paths, CfgPath project(), features)
 
 proc detectProject(): bool =
   ## find project by checking `currentDir` and its parents.
@@ -552,8 +692,10 @@ proc update(filter: string) =
   if updatedAny:
     notice project(), "dependency refs updated, run `atlas install` to update"
 
-proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[string]) =
+proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[string];
+                       envOptions: var EnvOptions) =
   var autoinit = true
+  context().flags.incl ParallelClones
   if existsEnv("NO_COLOR") or not isatty(stdout) or (getEnv("TERM") == "dumb"):
     setAtlasNoColors(true)
   for kind, key, val in getopt(params):
@@ -564,12 +706,26 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
       else:
         args.add key
     of cmdLongOption, cmdShortOption:
-      case normalize(key)
+      let optionKey =
+        if kind == cmdShortOption and key == "T": "nothread"
+        else: normalize(key)
+      case optionKey
       of "help", "h": writeHelp(0)
       of "version", "v": writeVersion()
       of "keepcommits": context().flags.incl KeepCommits
       of "keepfeatures", "k": context().flags.incl KeepFeatures
       of "allfeatures": context().flags.incl AllFeatures
+      of "binary": context().flags.incl BinaryNimEnv
+      of "source": context().flags.incl SourceNimEnv
+      of "gitref", "git-ref":
+        if val.len == 0:
+          writeHelp()
+        envOptions.gitRef = val
+      of "giturl", "git-url":
+        if val.len == 0:
+          writeHelp()
+        envOptions.gitUrl = val
+      of "githubpath", "github-path": context().flags.incl GitHubPath
       of "project", "p":
         context().flags.incl(ManualProjectArg)
         if val == ".":
@@ -591,7 +747,8 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
       of "dumpformular": context().flags.incl DumpFormular
       of "showgraph": context().flags.incl ShowGraph
       of "tree": context().flags.incl TreeView
-      of "update": context().flags.incl UpdateBeforeInstall
+      of "update", "u": context().flags.incl UpdateBeforeInstall
+      of "only": context().flags.incl UnlinkOnly
       of "ignoreurls": context().flags.incl IgnoreGitRemoteUrls
       of "keepworkspace": context().flags.incl KeepWorkspace
       of "autoenv": context().flags.incl AutoEnv
@@ -633,9 +790,13 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
         else: writeHelp()
       of "nolazydeps", "no-lazy-deps":
         context().flags.incl NoLazyDeps
+      of "nothread", "no-thread", "nothreads", "no-threads", "noparallel",
+         "no-parallel":
+        context().flags.excl ParallelClones
       of "parallel", "t":
         context().flags.incl ParallelClones
-        context().parallelCloneWorkers = parseParallelCloneWorkers(val)
+        if optionKey == "parallel" or val.len > 0:
+          context().parallelCloneWorkers = parseParallelCloneWorkers(val)
       of "verbosity":
         case val.normalize
         of "normal": setAtlasVerbosity(Info)
@@ -671,6 +832,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
 proc atlasRun*(params: seq[string]) =
   var action = ""
   var args: seq[string] = @[]
+  var envOptions: EnvOptions
   template singleArg() =
     if args.len != 1:
       fatal action & " command takes a single package name"
@@ -681,10 +843,24 @@ proc atlasRun*(params: seq[string]) =
     elif args.len != 1:
       fatal action & " command takes a single package name"
 
-  parseAtlasOptions(params, action, args)
+  parseAtlasOptions(params, action, args, envOptions)
 
   if UpdateBeforeInstall in context().flags and action != "install":
     fatal "--update option is only valid with `install`"
+  if UnlinkOnly in context().flags and action != "unlink":
+    fatal "--only option is only valid with `unlink`"
+  if ({BinaryNimEnv, SourceNimEnv, GitHubPath} * context().flags != {} or
+      envOptions.gitRef.len > 0 or envOptions.gitUrl.len > 0) and action != "env":
+    fatal "--binary, --source, --git-ref, --git-url, and --github-path " &
+      "options are only valid with `env`"
+  if {BinaryNimEnv, SourceNimEnv} <= context().flags:
+    fatal "--binary and --source cannot be used together"
+  if envOptions.gitUrl.len > 0 and envOptions.gitRef.len == 0:
+    fatal "--git-url requires --git-ref"
+  if envOptions.gitRef.len > 0 and BinaryNimEnv in context().flags:
+    fatal "--binary cannot be used with --git-ref"
+  if GitHubPath in context().flags and getEnv("GITHUB_PATH").len == 0:
+    fatal "--github-path requires the GITHUB_PATH environment variable"
 
   if action notin ["init", "tag", "search", "list"]:
     doAssert project().string != "" and project().dirExists(), "project was not set"
@@ -735,7 +911,7 @@ proc atlasRun*(params: seq[string]) =
 
   of "search":
     var pkgs: seq[PackageInfo] = @[]
-    removeLegacyPackageCaches()
+    migratePackageCaches()
     if fileExists(packageInfosFile()):
       pkgs = getPackageInfos()
     pkgsearch.search(pkgs, args)
@@ -760,6 +936,10 @@ proc atlasRun*(params: seq[string]) =
 
     linkPackage(linkDir, linkedNimbles[0])
 
+  of "unlink":
+    singleArg()
+    unlinkPackage(args[0], UnlinkOnly in context().flags)
+
   of "pin":
     optSingleArg($LockFileName)
     let exportNimble = Path(args[0]) == NimbleLockFileName
@@ -776,7 +956,14 @@ proc atlasRun*(params: seq[string]) =
     showSelectedDeps()
   of "env":
     singleArg()
-    setupNimEnv args[0], KeepNimEnv in context().flags
+    let mode =
+      if BinaryNimEnv in context().flags: NimEnvMode.Binary
+      elif SourceNimEnv in context().flags: NimEnvMode.Source
+      else: NimEnvMode.Auto
+    let source = NimSourceSpec(remoteUrl: envOptions.gitUrl, gitRef: envOptions.gitRef)
+    let installed = setupNimEnv(args[0], KeepNimEnv in context().flags, mode, source)
+    if installed and GitHubPath in context().flags:
+      discard addNimEnvToGitHubPath(args[0])
   of "outdated":
     listOutdated()
   else:
@@ -784,10 +971,14 @@ proc atlasRun*(params: seq[string]) =
 
 proc main() =
   setContext AtlasContext()
+  var completed = false
   try:
     atlasRun(commandLineParams())
+    completed = true
   finally:
     atlasWritePendingMessages()
+    atlasWriteErrorSummary()
+    atlasWriteResultFooter(completed and atlasErrors() == 0)
   if atlasErrors() > 0 and IgnoreErrors notin context().flags:
     quit 1
 
