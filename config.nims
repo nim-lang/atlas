@@ -110,30 +110,35 @@ task cleanTests, "Clean tests":
 
 task testReposSetup, "Setup atlas-tests from a cached zip":
   let version = "0.1.5"
-  let repo = "https://github.com/nim-lang/atlas-tests/"
-  let file = "atlas-tests.zip"
+  let repo = "https://github.com/nim-lang/atlas-tests"
+  const file = "atlas-tests.zip"
   let url = fmt"{repo}/releases/download/v{version}/{file}"
-  if not dirExists("atlas-tests"):
-    cleanTestsTask()
-    echo "Downloading Test Repos zip"
-    exec(fmt"curl -L -o {file} {url}")
-    echo "Unzipping Test Repos"
-    exec(fmt"unzip -o {file}")
-  else:
-    let actualver =
+  let hasTestRepos = dirExists("atlas-tests")
+  var actualver = ""
+  if hasTestRepos:
+    actualver =
       if fileExists("atlas-tests/atlas_tests.nimble"):
         readFile("atlas-tests/atlas_tests.nimble").split("=")[^1].replace("\"","").strip()
       else:
         "0.0.0"
     echo "Atlas Tests: got version: ", actualver , " expected: ", version
-    if version notin actualver:
-      echo fmt"Atlas Tests Outdated; Updating..."
-      echo "Downloading Test Repos zip"
-      exec(fmt"curl -L -o {file} {url}")
-      echo "Deleting Atlas Test Repos"
-      exec(fmt"mv atlas-tests atlas-tests-old-{actualver}")
-      echo "Unzipping Test Repos"
-      exec(fmt"unzip -o {file}")
+    if version in actualver:
+      return
+    echo "Atlas Tests Outdated; Updating..."
+  else:
+    cleanTestsTask()
+
+  echo "Downloading Test Repos zip"
+  exec(fmt"curl --fail --location --retry 3 -o {file} {url}")
+  if hasTestRepos:
+    echo "Moving old Test Repos aside"
+    mvDir("atlas-tests", "atlas-tests-old-" & actualver)
+  echo "Unzipping Test Repos"
+  when defined(windows):
+    exec "powershell -NoProfile -NonInteractive -Command \"" &
+      "Expand-Archive -LiteralPath '" & file & "' -DestinationPath '.' -Force -ErrorAction Stop\""
+  else:
+    exec(fmt"unzip -o {file}")
 
 task runGitHttpServer, "Run test http server":
   testReposSetupTask()
