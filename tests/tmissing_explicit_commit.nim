@@ -1,6 +1,6 @@
 import std/[os, osproc, sets, strutils, tables, tempfiles, unittest]
 
-import basic/[context, nimblecontext, pkgurls, reporters]
+import basic/[context, gitops, nimblecontext, pkgurls, reporters]
 import dependencies, depgraphs
 from integration_test_utils import withDir
 
@@ -97,3 +97,30 @@ suite "explicit commits absent from a normal clone":
       discard graph.activateGraph()
       check git(tmp / "available" / "deps" / "libdep", "rev-parse", "HEAD") == pullCommit
     check atlasErrors() == 0
+
+  test "unavailable branch requirements share a remote heads fetch":
+    setContext(AtlasContext())
+    let url = RemoteBase & "libdep"
+    let remote = remoteNameFromGitUrl(url)
+    let checkout = tmp / "branch-lookup"
+    git(tmp, "clone", "--no-tags", "--origin", remote, url, checkout)
+    git(checkout, "remote", "add", "origin", url)
+    git(lib, "branch", "newly-published", pullCommit)
+
+    let trace = tmp / "branch-lookup.trace"
+    let oldTrace = getEnv("GIT_TRACE")
+    let hadTrace = existsEnv("GIT_TRACE")
+    putEnv("GIT_TRACE", trace)
+    defer:
+      if hadTrace: putEnv("GIT_TRACE", oldTrace)
+      else: delEnv("GIT_TRACE")
+
+    let checkoutPath = Path(checkout)
+    for branch in [Version"#missing-one", Version"#missing-two", Version"#missing-one"]:
+      let tag = expandSpecial(checkoutPath, vtag = VersionTag(v: branch),
+        errorReportLevel = Debug)
+      check tag.commit.isEmpty()
+    let published = expandSpecial(checkoutPath, vtag = VersionTag(v: Version"#newly-published"),
+      errorReportLevel = Debug)
+    check published.commit.h == pullCommit
+    check readFile(trace).count("built-in: git fetch ") == 1

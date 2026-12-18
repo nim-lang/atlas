@@ -12,7 +12,7 @@ namedBin = {"atlasrun": "atlas-run"}.toTable
 # Dependencies
 
 requires "nim >= 2.0.0"
-requires "sat"
+requires "sat#9d52513b3c68bfb929dbd687d4fb2836cfee6936"
 
 task docs, "build Atlas's docs":
   exec "nim rst2html --putenv:atlasversion=$1 doc/atlas.md" % version

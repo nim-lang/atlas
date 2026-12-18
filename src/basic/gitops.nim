@@ -446,6 +446,12 @@ proc fetchRemoteHeadsByName(path: Path; remote: string; errorReportLevel: MsgKin
     message(errorReportLevel, path, "could not fetch remote heads:", outp)
   status == RES_OK
 
+proc fetchRemoteHeadsOnDemand(path: Path; remote: string; errorReportLevel: MsgKind): bool =
+  # One fetch checks all branches, including refs needed by later graph passes.
+  if context().remoteHeadFetchAttempts.containsOrIncl((path, remote)):
+    return false
+  fetchRemoteHeadsByName(path, remote, errorReportLevel)
+
 proc fetchRemoteHeadsAndTagsByName(path: Path; remote: string; errorReportLevel: MsgKind = Warning): bool =
   fetchRemoteTagsByName(path, remote, errorReportLevel) and
     fetchRemoteHeadsByName(path, remote, errorReportLevel)
@@ -626,7 +632,7 @@ proc loadRepoMetadata*(
     result.remoteRef = resolveRemoteTipRef(path, result.remoteName)
     if result.remoteName.len > 0 and result.remoteRef.len == 0:
       # Ensure we have remote heads available for branch resolution.
-      if fetchRemoteHeadsByName(path, result.remoteName, errorReportLevel):
+      if fetchRemoteHeadsOnDemand(path, result.remoteName, errorReportLevel):
         result.remoteRef = resolveRemoteTipRef(path, result.remoteName)
 
   result.originTip = tipFromRef(path, result.remoteName, result.remoteRef, errorReportLevel, isLocalOnly)
@@ -792,7 +798,7 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
     else:
       let remoteArgs = ["--verify", "--end-of-options", repo.remoteName & "/" & query & "^{commit}"]
       (commit, status) = execQuiet(GitRevParse, repo.path, remoteArgs)
-      if status != RES_OK and fetchRemoteHeadsByName(repo.path, repo.remoteName, Debug):
+      if status != RES_OK and fetchRemoteHeadsOnDemand(repo.path, repo.remoteName, Debug):
         repo.remoteRef = resolveRemoteTipRef(repo.path, repo.remoteName)
         repo.originTip = tipFromRef(
           repo.path, repo.remoteName, repo.remoteRef, errorReportLevel, repo.isLocalOnly)

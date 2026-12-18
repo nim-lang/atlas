@@ -839,6 +839,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
 
 proc atlasRun*(params: seq[string]) =
   resetAtlasMessageHistory()
+  context().remoteHeadFetchAttempts.clear()
   var action = ""
   var args: seq[string] = @[]
   var envOptions: EnvOptions
