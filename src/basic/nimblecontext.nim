@@ -2,6 +2,8 @@ import std/[paths, tables, files, os, uri, dirs, sets, strutils, unicode]
 import context, packageinfos, reporters, pkgurls, gitops, compiledpatterns, deptypes, versions
 
 type
+  PackageNotFoundError* = object of ValueError
+
   NimbleContext* = object
     packageToDependency*: OrderedTable[PkgUrl, Package]
     packageExtras*: OrderedTable[string, PkgUrl]
@@ -12,7 +14,6 @@ type
     nameOverrides*: Patterns
     urlOverrides*: Patterns
     hasPackageList*: bool
-    notFoundNames: HashSet[string]
 
 proc findNimbleFile*(dir: Path, projectName: string = ""): seq[Path] =
   ## Finds Nimble files in `dir`.
@@ -278,10 +279,10 @@ proc createUrl*(nc: var NimbleContext, nameOrig: string): PkgUrl =
       result = lname
     else:
       let lname = unicode.toLower(name)
-      if lname notin nc.notFoundNames:
-        warn "atlas:nimblecontext", "name not found in packages database:", $name
-        nc.notFoundNames.incl lname
-      raise newException(ValueError, "project name not found in packages database: " & $lname & " original: " & $nameOrig)
+      # Use the registry key so the reporter warns once across all manifests.
+      warn "atlas:nimblecontext", "name not found in packages database:", lname
+      raise newException(PackageNotFoundError,
+        "project name not found in packages database: " & lname & " original: " & nameOrig)
   
   if not result.isEmpty():
     let packageName =
