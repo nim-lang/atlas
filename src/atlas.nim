@@ -678,6 +678,7 @@ proc update(filter: string) =
     for i, job in updateJobs:
       let updateResult = updateResults[i]
       if updateResult.exitCode == 0:
+        markRemoteHeadsFetched(job.repoPath, job.remoteName)
         debug job.repoName, "updated remote refs"
         inc updated
       else:
@@ -839,7 +840,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
 
 proc atlasRun*(params: seq[string]) =
   resetAtlasMessageHistory()
-  context().remoteHeadFetchAttempts.clear()
+  context().remoteHeadFetches.clear()
   var action = ""
   var args: seq[string] = @[]
   var envOptions: EnvOptions

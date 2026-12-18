@@ -38,6 +38,9 @@ type
   CloneStatus* = enum
     Ok, NotFound, OtherError
 
+  HeadFetchState* = enum
+    hfPending, hfRetry, hfFinished
+
   Flag* = enum
     KeepCommits
     CfgHere
@@ -89,7 +92,7 @@ type
     parallelCloneWorkers*: int = DefaultParallelCloneWorkers
     features*: HashSet[string]
     keptFeatures*: HashSet[string]
-    remoteHeadFetchAttempts*: HashSet[(Path, string)]
+    remoteHeadFetches*: Table[(Path, string), HeadFetchState]
 
 var
   atlasContext {.threadvar.}: AtlasContext
