@@ -467,14 +467,22 @@ proc fetchRemoteHeadsByName(path: Path; remote: string; errorReportLevel: MsgKin
     message(errorReportLevel, path, "could not fetch remote heads:", outp)
   status == RES_OK
 
+proc headFetchKey(path: Path; remote: string): (string, string) =
+  # A string key works with Nim 2.0, where Path has no hash overload.
+  let directory = normalizedPath($path.absolutePath)
+  when defined(windows):
+    (directory.toLowerAscii(), remote)
+  else:
+    (directory, remote)
+
 proc markRemoteHeadsFetched*(path: Path; remote: string) =
   if UpdateBeforeInstall in context().flags:
-    context().remoteHeadFetches[(path.absolutePath, remote)] = hfFinished
+    context().remoteHeadFetches[headFetchKey(path, remote)] = hfFinished
 
 proc fetchRemoteHeadsOnDemand(path: Path; remote: string; errorReportLevel: MsgKind): bool =
   # A successful fetch covers every branch. After a failure allow one later
   # lookup to retry, without repeating timeouts for every historical release.
-  let key = (path.absolutePath, remote)
+  let key = headFetchKey(path, remote)
   let state = context().remoteHeadFetches.getOrDefault(key)
   if state == hfFinished:
     return false

@@ -92,7 +92,7 @@ type
     parallelCloneWorkers*: int = DefaultParallelCloneWorkers
     features*: HashSet[string]
     keptFeatures*: HashSet[string]
-    remoteHeadFetches*: Table[(Path, string), HeadFetchState]
+    remoteHeadFetches*: Table[(string, string), HeadFetchState]
 
 var
   atlasContext {.threadvar.}: AtlasContext
