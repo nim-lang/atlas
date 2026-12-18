@@ -174,8 +174,6 @@ reuses that release's metadata, including metadata loaded from cache. Ref names
 are still resolved again, so a moving branch can select a new commit. For unseen
 explicit commits, Atlas scans Nimble-file history to find version bases, but
 calculates distances only for the requested releases.
-When a branch requirement cannot be resolved locally, Atlas attempts one fetch
-of all branches from that dependency remote per command.
 
 Historical Nimble-file contents are also cached under
 `deps/.cache/nimble-files-v1`, scoped to the package, subdirectory, and full Git
