@@ -68,6 +68,7 @@ type
     NoLazyDeps
     ParallelClones
     UpdateBeforeInstall
+    UpdateOnInstallFailure
     KeepFeatures
     AllFeatures
     TreeView
