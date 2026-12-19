@@ -67,12 +67,40 @@ suite "Atlas tag mirrors":
       check git(checkout, "rev-parse", "refs/atlas/tags/origin/v1.0.0") == firstCommit
       let originalSnapshot = tagRefsSnapshot(loadRepoMetadata(repoPath))
 
+      # The local copy must work even when upload-pack hides the source refs.
+      git(checkout, "config", "uploadpack.hideRefs", "refs/atlas")
+      git(checkout, "config", "transfer.hideRefs", "refs/remotes")
       git(origin, "tag", "-d", "v1.0.0")
       git(origin, "tag", "-f", "v2.0.0", secondCommit)
       git(origin, "-c", "tag.gpgSign=false", "tag", "-am", "Third release", "v3.0.0", firstCommit)
       git(origin, "branch", "-D", "retired")
+      git(origin, "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "Third")
+      let thirdCommit = git(origin, "rev-parse", "HEAD")
+      git(origin, "branch", "feature/new", thirdCommit)
       check hasNewTags(repoPath) == some((outdated: true, newTags: 2))
-      refresh(checkout, remote, parallel)
+      block:
+        let trace = root / "refresh.trace"
+        let oldTrace = getEnv("GIT_TRACE")
+        let hadTrace = existsEnv("GIT_TRACE")
+        putEnv("GIT_TRACE", trace)
+        defer:
+          if hadTrace: putEnv("GIT_TRACE", oldTrace)
+          else: delEnv("GIT_TRACE")
+        refresh(checkout, remote, parallel)
+        var fetches = 0
+        for line in lines(trace):
+          if "built-in: git fetch " in line and
+              ("+refs/tags/*:" in line or "+refs/heads/*:" in line):
+            check "+refs/tags/*:" in line and "+refs/heads/*:" in line
+            inc fetches
+        check fetches == 1
+      check git(checkout, "rev-parse", "refs/remotes/" & remote & "/trunk") == thirdCommit
+      check git(checkout, "rev-parse", "refs/remotes/" & remote & "/feature/new") == thirdCommit
+      check git(checkout, "rev-parse", "refs/remotes/origin/feature/new") == thirdCommit
+      check git(checkout, "rev-parse", "refs/atlas/tags/origin/v2.0.0") == secondCommit
+      check git(checkout, "ls-remote", ".", "refs/atlas/*", "refs/remotes/*") == ""
+      check git(checkout, "for-each-ref", "--format=%(refname)",
+                "refs/atlas/heads/" & remote & "/retired") == ""
 
       check git(checkout, "for-each-ref", "--format=%(refname)", tagPrefix & "v1.0.0") == ""
       check git(checkout, "rev-parse", tagPrefix & "v2.0.0") == secondCommit

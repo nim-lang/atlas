@@ -30,24 +30,11 @@ type
     progressJob: GitProgressJob
 
 proc cloneProgressJob(pkg: Package; checkoutDir: Path): GitProgressJob =
-  let canonicalUrl = pkg.url.cloneUri()
-  let remote = gitops.remoteNameFromGitUrl($canonicalUrl)
-  let effectiveUrl = gitops.maybeUrlProxy(canonicalUrl)
-  result = GitProgressJob(
+  GitProgressJob(
     label: pkg.projectName,
     command: "git",
-    args: @["clone"]
+    args: gitops.cloneArgs(pkg.url.cloneUri(), checkoutDir, mirrorTags = true, progress = true)
   )
-  if $context().proxy == "" or DumbProxy notin context().flags:
-    if ShallowClones in context().flags:
-      result.args.add "--depth=1"
-  if remote.len > 0:
-    result.args.add "--origin"
-    result.args.add remote
-  result.args.add "--no-tags"
-  result.args.add "--progress"
-  result.args.add $effectiveUrl
-  result.args.add $checkoutDir
 
 proc markCloneFailure(pkg: var Package; details: string) =
   pkg.state = Error
@@ -55,20 +42,6 @@ proc markCloneFailure(pkg: var Package; details: string) =
     pkg.errors.add details
   else:
     pkg.errors.add "clone failed"
-
-proc finishClonedDependency(
-    nc: NimbleContext;
-    pkg: var Package;
-    checkoutDir: Path;
-    officialUrl: PkgUrl;
-    isFork: bool
-) =
-  pkg.completeClonedPackage(checkoutDir)
-  var repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
-  if isFork:
-    discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
-  discard gitops.fetchRemoteTags(repo)
-  pkg.state = Found
 
 proc processCloneEpoch(
     nc: var NimbleContext;
@@ -86,18 +59,32 @@ proc processCloneEpoch(
     workerCount = context().parallelCloneWorkers
   )
 
+  var tagJobs: seq[GitProgressJob]
   for i, job in cloneJobs:
     var pkg = nc.packageToDependency[job.pkgUrl]
     let cloneResult = cloneResults[i]
     if cloneResult.exitCode == 0 and isGitDir(job.checkoutDir):
       let officialUrl = nc.lookup(pkg.projectName())
-      let isFork = pkg.isFork
-      nc.finishClonedDependency(pkg, job.checkoutDir, officialUrl, isFork)
+      pkg.completeClonedPackage(job.checkoutDir)
+      let repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
+      if pkg.isFork:
+        discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
+      if repo.remoteName.len > 0 and not repo.hasTagMirror():
+        let commands = mirrorFetchCommands(repo.remoteName, includeHeads = false)
+        tagJobs.add GitProgressJob(label: pkg.projectName, command: "git",
+          workingDir: $pkg.ondisk, args: commands[0], followUpArgs: commands[1..^1])
+      pkg.state = Found
     else:
       var details = cloneResult.output.strip()
       if details.len == 0:
         details = "clone failed for " & $pkg.url.cloneUri()
       pkg.markCloneFailure(details)
+
+  # Shallow clones still need a separate fetch before release discovery.
+  for res in runGitProgressJobs(tagJobs, title = "atlas:tags",
+                                workerCount = context().parallelCloneWorkers):
+    if res.exitCode != 0:
+      warn res.label, "could not fetch remote tags:", res.output.strip()
 
 proc childDependencyState(pkg: Package; deferChildDeps: bool): PackageState =
   ## Returns the initial state for newly discovered child dependencies.

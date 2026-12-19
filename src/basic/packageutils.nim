@@ -169,7 +169,7 @@ proc clonePackage*(
       pkg.isLocalOnly = true
       copyFromDisk(pkg, checkoutDir)
     else:
-      gitops.clone(pkg.url.cloneUri(), checkoutDir)
+      gitops.clone(pkg.url.cloneUri(), checkoutDir, mirrorTags = true)
 
   if status != Ok:
     pkg.state = Error
@@ -179,8 +179,9 @@ proc clonePackage*(
   pkg.completeClonedPackage(checkoutDir)
 
   if not pkg.isLocalOnly:
-    var repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
+    let repo = gitops.loadRepoMetadata(pkg.ondisk, expectedCanonicalUrl = $pkg.url.cloneUri())
     if isFork:
       discard gitops.ensureRemoteForUrl(pkg.ondisk, officialUrl.cloneUri())
-    discard gitops.fetchRemoteTags(repo)
+    if not repo.hasTagMirror():
+      discard gitops.fetchRemoteTags(repo)
   pkg.state = Found

@@ -1,6 +1,7 @@
-import std/[os, osproc, streams, strutils, unittest]
+import std/[os, osproc, streams, strutils, tempfiles, unittest]
 
-import basic/reporters
+import basic/[nimblecontext, nimbleparser, reporters]
+from basic/deptypes import HasBrokenDep
 
 const RepoRoot = currentSourcePath().parentDir().parentDir()
 
@@ -90,6 +91,21 @@ if paramCount() > 0 and paramStr(1) == "reporter-child":
   stdout.writeLine "reset-count=" & $atlasErrors()
   quit 0
 
+if paramCount() > 0 and paramStr(1) == "missing-packages-child":
+  setAtlasNoColors(true)
+  setAtlasVerbosity(Notice)
+  var nc = NimbleContext()
+  for file in ["faststreams-a", "faststreams-b", "serialization"]:
+    let path = Path(file & ".nimble")
+    let release = nc.parseNimbleFile(path)
+    doAssert release.status == HasBrokenDep
+    doAssert $path in release.err
+  resetAtlasMessageHistory()
+  stdout.writeLine "next command"
+  setAtlasVerbosity(Debug)
+  discard nc.parseNimbleFile(Path"faststreams-a.nimble")
+  quit 0
+
 if paramCount() > 0 and paramStr(1) == "repeated-messages-child":
   setAtlasNoColors(true)
   setAtlasVerbosity(Notice)
@@ -161,3 +177,21 @@ suite "CLI failure summary":
     check child.output.count("expanding packages") == 2
     check child.output.count("conflicting package URL: second URL") == 1
     check child.output.count("conflicting package URL: third URL") == 1
+
+  test "missing packages warn once per command across manifests and revisions":
+    let dir = createTempDir("atlas-missing-packages-", "")
+    defer: removeDir(dir)
+    writeFile(dir / "faststreams-a.nimble", "requires \"std_shims\"\n")
+    writeFile(dir / "faststreams-b.nimble", "requires \"STD_SHIMS\"\n")
+    writeFile(dir / "serialization.nimble",
+      "requires \"std_shims\"\nrequires \"another_missing\"\nrequires \"gh:invalid\"\n")
+    let child = runProgram(getAppFilename(), @["missing-packages-child"], dir)
+    checkpoint child.output
+    check child.exitCode == 0
+    let runs = child.output.split("next command")
+    require runs.len == 2
+    check runs[0].toLowerAscii().count("std_shims") == 1
+    check runs[0].count("another_missing") == 1
+    check "cannot resolve dependency package name: gh:invalid" in runs[0]
+    check "name not found in packages database: std_shims" in runs[1]
+    check "(faststreams-a.nimble) cannot resolve dependency package name: std_shims" in runs[1]

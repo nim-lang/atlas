@@ -30,9 +30,10 @@ proc processRequirement(nc: var NimbleContext;
     try:
       url = nc.createUrl(name)  # This will handle both name and URL overrides internally
     except ValueError, IOError, OSError:
-      let err = getCurrentExceptionMsg()
       result.status = HasBrokenDep
-      warn nimbleFile, "cannot resolve dependency package name:", name, "error:", $err
+      let level = if getCurrentException() of PackageNotFoundError: Debug else: Warning
+      message level, nimbleFile, "cannot resolve dependency package name:", name,
+        "error:", getCurrentExceptionMsg()
       result.err.addError $nimbleFile, "cannot resolve package name: " & name
       url = toPkgUriRaw(parseUri("error://" & name))
 
