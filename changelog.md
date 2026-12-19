@@ -1,5 +1,11 @@
 # Atlas changelog
 
+## 0.17.4
+
+- `atlas install -U` installs using the available dependency refs first.
+  If the install fails, Atlas refreshes the package index and dependency
+  repositories, then retries once in the same process.
+
 ## 0.17.3
 
 - Full dependency clones now download release tags during the clone, saving

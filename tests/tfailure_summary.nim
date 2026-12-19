@@ -1,6 +1,6 @@
 import std/[os, osproc, streams, strutils, tempfiles, unittest]
 
-import basic/[nimblecontext, nimbleparser, reporters]
+import basic/[nimblecontext, nimbleparser, pkgurls, reporters]
 from basic/deptypes import HasBrokenDep
 
 const RepoRoot = currentSourcePath().parentDir().parentDir()
@@ -35,6 +35,12 @@ proc initPackage(dir, name, version: string; requires: openArray[string] = []) =
   for command in commands:
     let res = run(command, dir)
     doAssert res.exitCode == 0, command & "\n" & res.output
+
+proc git(dir: string; args: varargs[string]): string {.discardable.} =
+  let command = "git " & quoteShellCommand(args)
+  let res = run(command, dir)
+  doAssert res.exitCode == 0, command & "\n" & res.output
+  res.output.strip()
 
 proc buildAtlas(outputPath: string) =
   let command = "nim c -d:debug -o:" & outputPath.quoteShell() & " " &
@@ -170,6 +176,84 @@ suite "CLI failure summary":
       check "failure " & $index in footer
     check "count=7" in footer
     check footer.strip().endsWith("reset-count=0")
+
+  test "install -U refreshes only on failure and retries once":
+    let base = createTempDir("atlas-install-retry-", "")
+    defer: removeDir(base)
+    let atlasBin = base / ("atlas".addFileExt(ExeExt))
+    buildAtlas(atlasBin)
+    let workspace = base / "workspace"
+    createSuccessWorkspace(workspace)
+    let rootManifest = workspace / "success.nimble"
+    let origin = base / "fixture"
+    let depUrl = "https://example.invalid/owner/fixture"
+    let dep = workspace / "deps" / "fixture"
+    initPackage(origin, "fixture", "1.0.0")
+    git(workspace, "clone", origin, dep)
+    git(dep, "remote", "set-url", "origin", depUrl)
+    let fixtureUrl = toWindowsFileUrl("file://" & origin)
+    git(dep, "config", "url." & fixtureUrl & ".insteadOf", depUrl)
+
+    # Keep package-index refreshes local as well.
+    let registry = base / "registry"
+    initPackage(registry, "registry", "1.0.0")
+    writeFile(registry / "packages.json", "[]\n")
+    git(registry, "add", "packages.json")
+    git(registry, "-c", "commit.gpgSign=false", "commit", "-m", "Seed package index")
+    git(workspace, "clone", registry, workspace / "deps" / ".packages")
+
+    proc requireVersion(version: string) =
+      writeFile(rootManifest, "version = \"0.1.0\"\nrequires \"" & depUrl & " == " & version & "\"\n")
+
+    let options = @["--colors:off", "--verbosity:normal", "--noexec"]
+    let retryNotice = "install failed; updating dependencies and retrying"
+    let refreshNotice = "updating packages database"
+    requireVersion("1.0.0")
+    let warm = runProgram(atlasBin, options & @["install", "-U"], workspace)
+    checkpoint warm.output
+    require warm.exitCode == 0
+    check refreshNotice notin warm.output
+    check retryNotice notin warm.output
+
+    writeFile(origin / "fixture.nimble", "version = \"2.0.0\"\n")
+    git(origin, "add", "fixture.nimble")
+    git(origin, "-c", "commit.gpgSign=false", "commit", "-m", "Update fixture")
+    git(origin, "tag", "v2.0.0")
+    requireVersion("2.0.0")
+    let recovered = runProgram(atlasBin, options & @["-U", "install"], workspace)
+    checkpoint recovered.output
+    require recovered.exitCode == 0
+    check recovered.output.count(retryNotice) == 1
+    check recovered.output.count(refreshNotice) == 1
+    check "[Error]" notin recovered.output
+    check "error summary:" notin recovered.output
+    check git(dep, "rev-parse", "HEAD") == git(origin, "rev-parse", "v2.0.0")
+
+    writeFile(workspace / "deps" / ".cache" / "packages.json", "{")
+    let repaired = runProgram(atlasBin, options & @["install", "-U"], workspace)
+    checkpoint repaired.output
+    require repaired.exitCode == 0
+    check repaired.output.count(retryNotice) == 1
+    check repaired.output.count(refreshNotice) == 1
+    check "[Error]" notin repaired.output
+
+    requireVersion("3.0.0")
+    let cfg = readFile(workspace / "nim.cfg")
+    let failed = runProgram(atlasBin, options & @["install", "--update-on-failure"], workspace)
+    checkpoint failed.output
+    check failed.exitCode != 0
+    check failed.output.count(retryNotice) == 1
+    check failed.output.count(refreshNotice) == 1
+    check "error summary: 1 error reported" in failed.output
+    check "dependency conflict:" in failed.output
+    check readFile(workspace / "nim.cfg") == cfg
+
+    requireVersion("2.0.0")
+    let eager = runProgram(atlasBin, options & @["install", "-u", "-U"], workspace)
+    checkpoint eager.output
+    check eager.exitCode == 0
+    check eager.output.count(refreshNotice) == 1
+    check retryNotice notin eager.output
 
   test "identical notices and warnings print once per command":
     let child = runProgram(getAppFilename(), @["repeated-messages-child"], os.getCurrentDir())

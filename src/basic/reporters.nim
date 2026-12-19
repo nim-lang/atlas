@@ -29,6 +29,7 @@ type
     messages: seq[(MsgKind, string, seq[string])] # delayed output
     recentErrors: seq[(string, seq[string])]
     reportedMessages: HashSet[(MsgKind, string, seq[string])]
+    retrying: bool
 
   AtlasFatalError* = object of CatchableError
 
@@ -166,6 +167,9 @@ proc message(c: var Reporter; k: MsgKind; p: string, args: openArray[string]) =
     c.recentErrors.add (p, @args)
     if c.recentErrors.len > 5:
       c.recentErrors.delete(0)
+    if c.retrying:
+      writeMessage c, Debug, p, @args
+      return
   if k in {Warning, Notice} and k <= c.verbosity and
       c.reportedMessages.containsOrIncl((k, p, @args)):
     return
@@ -218,11 +222,34 @@ proc doInfoNow*(c: var Reporter; p: string, args: seq[string]) =
   writeMessage c, Info, p, @args
 
 proc doFatal*(c: var Reporter, msg: string, prefix = "fatal", code: int) =
+  if c.retrying:
+    message(c, Error, prefix, [msg])
+    raise newException(AtlasFatalError, msg)
   when defined(debug):
     writeStackTrace()
   writeMessage(c, Error, prefix, @[msg])
   atlasWriteResultFooter(false)
   quit code
+
+proc tryBeforeRetry*(source: string; action: proc()): bool =
+  ## Record first-attempt errors for control flow and log them at debug level.
+  ## Restore the previous error state so the retry gets its own result.
+  let errorsBefore = atlasReporter.errors
+  let recentBefore = atlasReporter.recentErrors
+  atlasReporter.retrying = true
+  try:
+    action()
+  except AtlasFatalError:
+    # The fatal diagnostic was recorded above.
+    discard
+  except CatchableError as err:
+    message(atlasReporter, Error, source, [err.msg])
+  finally:
+    atlasReporter.retrying = false
+  result = atlasReporter.errors == errorsBefore
+  if not result:
+    atlasReporter.errors = errorsBefore
+    atlasReporter.recentErrors = recentBefore
 
 when not compiles($(Path("test"))):
   template `$`*(x: Path): string =

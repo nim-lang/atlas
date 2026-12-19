@@ -379,6 +379,11 @@ in its description (or name or list of tags).
 
 Use the project's `.nimble` file to set up dependencies.
 
+Use `atlas install -U` (or `--update-on-failure`) to try a normal install
+first. On failure, Atlas refreshes the package index and dependency refs,
+then retries once in the same process. Use `--verbosity:debug` to see the
+first attempt's errors. Use `-u` or `--update` to refresh before installing.
+
 Dependency repositories are cloned and updated in parallel by default, using
 six workers by default. Use `--no-thread`/`-T` to process them sequentially. The legacy
 `-t` option remains accepted, and `--parallel[=count]`/`-t[=count]` can still

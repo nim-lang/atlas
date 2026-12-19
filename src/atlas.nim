@@ -32,6 +32,8 @@ Commands:
                         and patch the project's Nimble file
   install               use the nimble file to setup the project's dependencies
     --update, -u        update dependency repositories before solving
+    --update-on-failure, -U
+                        try installing first, then update and retry on failure
   update [filter]       update every dependency that matches the filter
                         whether by name or URL. All dependencies are updated
                         if no filter is given.
@@ -702,6 +704,25 @@ proc update(filter: string) =
   if updatedAny and UpdateBeforeInstall notin context().flags:
     notice project(), "dependency refs updated, run `atlas install` to update"
 
+proc install() =
+  if UpdateBeforeInstall in context().flags:
+    update("")
+  let nimbleFile = findProjectNimbleFile()
+  proc attempt() =
+    var nc = createNimbleContext()
+    installDependencies(nc, nimbleFile)
+
+  if UpdateOnInstallFailure in context().flags and UpdateBeforeInstall notin context().flags:
+    if not tryBeforeRetry("atlas:install", attempt):
+      notice "atlas:install", "install failed; updating dependencies and retrying"
+      context().remoteHeadFetches.clear()
+      context().flags.incl UpdateBeforeInstall
+      defer: context().flags.excl UpdateBeforeInstall
+      update("")
+      attempt()
+  else:
+    attempt()
+
 proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[string];
                        envOptions: var EnvOptions) =
   var autoinit = true
@@ -718,6 +739,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
     of cmdLongOption, cmdShortOption:
       let optionKey =
         if kind == cmdShortOption and key == "T": "nothread"
+        elif kind == cmdShortOption and key == "U": "updateonfailure"
         else: normalize(key)
       case optionKey
       of "help", "h": writeHelp(0)
@@ -758,6 +780,7 @@ proc parseAtlasOptions(params: seq[string], action: var string, args: var seq[st
       of "showgraph": context().flags.incl ShowGraph
       of "tree": context().flags.incl TreeView
       of "update", "u": context().flags.incl UpdateBeforeInstall
+      of "updateonfailure", "update-on-failure": context().flags.incl UpdateOnInstallFailure
       of "only": context().flags.incl LinkOnly
       of "ignoreurls": context().flags.incl IgnoreGitRemoteUrls
       of "keepworkspace": context().flags.incl KeepWorkspace
@@ -858,6 +881,8 @@ proc atlasRun*(params: seq[string]) =
 
   if UpdateBeforeInstall in context().flags and action != "install":
     fatal "--update option is only valid with `install`"
+  if UpdateOnInstallFailure in context().flags and action != "install":
+    fatal "--update-on-failure option is only valid with `install`"
   if LinkOnly in context().flags and action notin ["link", "unlink"]:
     fatal "--only option is only valid with `link` and `unlink`"
   if ({BinaryNimEnv, SourceNimEnv, GitHubPath} * context().flags != {} or
@@ -893,12 +918,7 @@ proc atlasRun*(params: seq[string]) =
     singleArg()
     tag(args[0])
   of "install":
-    if UpdateBeforeInstall in context().flags:
-      update("")
-    let nimbleFile = findProjectNimbleFile()
-
-    var nc = createNimbleContext()
-    installDependencies(nc, nimbleFile)
+    install()
 
   of "update":
     update(if args.len == 0: "" else: args[0])
