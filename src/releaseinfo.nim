@@ -183,6 +183,13 @@ proc deduplicateReleases(
   for (ver, rel) in versions:
     result.add((ver, uniqueReleases[rel]))
 
+proc resolveExplicitRef(pkg: Package; repo: var RepoMetadata; version: VersionTag): VersionTag =
+  # Record the Git result before release filtering, including broken manifests.
+  var resolved: ResolvedRef
+  result = gitops.expandSpecial(repo, version, resolved, Debug)
+  if not version.v.isHead:
+    pkg.resolvedRefs[version.v.string] = resolved
+
 proc loadPackageReleaseInfo*(
     nc: var NimbleContext;
     pkg: var Package,
@@ -233,7 +240,7 @@ proc loadPackageReleaseInfo*(
     # Explicit refs discovered in historical releases are candidates. The solver
     # reports any unsatisfied requirements that affect resolution.
     for version in mitems(result.expandedExplicitVersions):
-      let vtag = gitops.expandSpecial(repo, vtag = version, errorReportLevel = Debug)
+      let vtag = pkg.resolveExplicitRef(repo, version)
       version = vtag
       debug pkg.url.projectName, "explicit version:", $version, "vtag:", repr vtag
 
@@ -291,7 +298,7 @@ proc loadPackageReleaseInfo*(
 
       debug pkg.url.projectName, "nimble explicit versions:", $explicitVersions
       for version in explicitVersions:
-        let vtag = gitops.expandSpecial(repo, vtag = version, errorReportLevel = Debug)
+        let vtag = pkg.resolveExplicitRef(repo, version)
         if not vtag.commit.isEmpty() and not uniqueCommits.containsOrIncl(vtag.commit):
           discard result.releases.addRelease(nc, pkg, vtag)
 

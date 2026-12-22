@@ -34,6 +34,7 @@ suite "dependency conflict diagnostics":
     let siwin = pkg("siwin")
     let ui = pkg("ui")
     discard siwin.release("1.0.0", "abcdef123456", pinned = true)
+    siwin.resolvedRefs["#abcdef"] = ResolvedRef(kind: refCommit, target: "abcdef123456")
     discard siwin.release("2.0.0", "fedcba654321")
   teardown:
     setContext(oldContext)

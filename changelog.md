@@ -5,6 +5,8 @@
 - A root `requires "pkg#commit"` can override transitive version requirements
   and commit pins for that package. Atlas reports each bypassed requirement
   with the selected commit.
+- Branch and tag names take precedence over abbreviated commit hashes. Atlas
+  warns on a name collision and rejects ambiguous commit abbreviations.
 
 ## 0.17.4
 

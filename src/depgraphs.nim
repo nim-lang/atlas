@@ -159,29 +159,18 @@ proc requirementMatches*(query: VersionInterval; depVer: PackageVersion; depRel:
   else:
     result = query.matches(depRel.version)
 
-proc isNamedRef(pkg: Package; query: VersionInterval): bool =
-  if not pkg.isNil:
-    let refName = Version(query.versionKey)
-    for ver, _ in pkg.validVersions():
-      if ver.version == refName and not ver.vtag.isPinned:
-        return true
+proc requirementMatches(pkg: Package; query: VersionInterval; ver: PackageVersion;
+                        rel: NimbleRelease): bool =
+  if query.isSpecial and query.versionKey in pkg.resolvedRefs:
+    let resolved = pkg.resolvedRefs[query.versionKey]
+    return resolved.target.len > 0 and resolved.target == ver.commit.h
+  result = requirementMatches(query, ver, rel)
 
 proc resolvedCommitPin(pkg: Package; query: VersionInterval): VersionInterval =
-  if pkg.isNil or not query.isCommit:
-    return
-  let prefix = query.versionKey.substr(1)
-  var commit = ""
-  var pinned = false
-  for ver, _ in pkg.validVersions():
-    if ver.version == Version(query.versionKey) and not ver.vtag.isPinned:
-      return
-    if ver.commit.h.startsWith(prefix):
-      if commit.len > 0 and commit != ver.commit.h:
-        return
-      commit = ver.commit.h
-      pinned = pinned or ver.vtag.isPinned
-  if pinned:
-    result = createQueryEq(Version("#" & commit))
+  if query.isCommit:
+    let resolved = pkg.resolvedRefs.getOrDefault(query.versionKey)
+    if resolved.kind == refCommit:
+      result = createQueryEq(Version("#" & resolved.target))
 
 proc effectiveRequirement(graph: DepGraph; owner: Package; dep: PkgUrl;
                           query: VersionInterval): VersionInterval =
@@ -190,9 +179,12 @@ proc effectiveRequirement(graph: DepGraph; owner: Package; dep: PkgUrl;
   if owner.isRoot or graph.root.isNil:
     return
   let depPkg = graph.pkgs.getOrDefault(dep)
-  if query.isSpecial and not query.isHead and
-      (not query.isCommit or depPkg.isNamedRef(query)):
+  if depPkg.isNil:
     return
+  if query.isSpecial and not query.isHead:
+    let resolved = depPkg.resolvedRefs.getOrDefault(query.versionKey)
+    if not query.isCommit or resolved.kind in {refBranch, refTag, refAmbiguous}:
+      return
   var rootRelease: NimbleRelease
   for _, rel in graph.root.validVersions():
     if not rootRelease.isNil:
@@ -250,7 +242,7 @@ proc reportCommitOverrides(graph: DepGraph) =
         if req.query != req.requestedQuery and req.url in graph.pkgs:
           let dep = graph.pkgs[req.url]
           if dep.active and not dep.activeVersion.isNil and
-              not requirementMatches(req.requestedQuery, dep.activeVersion,
+              not dep.requirementMatches(req.requestedQuery, dep.activeVersion,
                 dep.activeNimbleRelease()):
             warn "atlas:resolved", "root commit pin replaced requirement:",
               requirementDescription(req)
@@ -306,7 +298,8 @@ proc findDependencyConflict*(graph: DepGraph): seq[string] =
             continue
           var matches = false
           for candidate in choices.getOrDefault(req.url):
-            if requirementMatches(req.query, candidate, graph.pkgs[req.url].versions[candidate]):
+            if graph.pkgs[req.url].requirementMatches(req.query, candidate,
+                graph.pkgs[req.url].versions[candidate]):
               matches = true
               break
           if not matches:
@@ -346,7 +339,8 @@ proc findDependencyConflict*(graph: DepGraph): seq[string] =
             continue
           var compatible: seq[PackageVersion]
           for candidate in choices.getOrDefault(req.url):
-            if requirementMatches(req.query, candidate, graph.pkgs[req.url].versions[candidate]):
+            if graph.pkgs[req.url].requirementMatches(req.query, candidate,
+                graph.pkgs[req.url].versions[candidate]):
               compatible.add candidate
           choices[req.url] = compatible
           if compatible.len == 0:
@@ -375,8 +369,8 @@ proc hasSatisfiedFeatureDeps(graph: DepGraph; pkg: Package;
     let depRel = depPkg.activeNimbleRelease()
     if depRel.isNil:
       return false
-    if not requirementMatches(graph.effectiveRequirement(pkg, depUrl, query),
-                               depPkg.activeVersion, depRel):
+    let effective = graph.effectiveRequirement(pkg, depUrl, query)
+    if not depPkg.requirementMatches(effective, depPkg.activeVersion, depRel):
       return false
 
   true
@@ -475,7 +469,7 @@ proc addVersionConstraints(
 
       var hasCompatible = false
       for depVer, relVer in depNode.validVersions():
-        let depMatches = requirementMatches(query, depVer, relVer)
+        let depMatches = depNode.requirementMatches(query, depVer, relVer)
         trace pkg.url.projectName, "checking dependency version:", $depVer, "query:", $query, "matches:", $depMatches
         if depMatches:
           hasCompatible = true
@@ -521,7 +515,7 @@ proc addVersionConstraints(
       var compatibleVersions: seq[VarId]
       var featureVersions: Table[VarId, seq[VarId]]
       for depVer, nimbleRelease in depNode.validVersions():
-        let depMatches = requirementMatches(query, depVer, nimbleRelease)
+        let depMatches = depNode.requirementMatches(query, depVer, nimbleRelease)
         trace pkg.url.projectName, "checking dependency:", depNode.url.projectName, "version:", $depVer, "query:", $query, "matches:", $depMatches
         if depMatches:
           compatibleVersions.add(depVer.vid)
@@ -574,7 +568,7 @@ proc addVersionConstraints(
 
         var compatibleVersions: seq[VarId] = @[]
         for depVer, relVer in depNode.validVersions():
-          if requirementMatches(query, depVer, relVer):
+          if depNode.requirementMatches(query, depVer, relVer):
             compatibleVersions.add(depVer.vid)
           elif depVer == toVersionTag("*@head").toPkgVer:
             compatibleVersions.add(depVer.vid)
@@ -610,7 +604,7 @@ proc reportRootRequirements(graph: DepGraph) =
         var matches: seq[string]
         if req.url in graph.pkgs:
           for candidate, depRel in graph.pkgs[req.url].validVersions():
-            if requirementMatches(req.query, candidate, depRel):
+            if graph.pkgs[req.url].requirementMatches(req.query, candidate, depRel):
               matches.add $candidate
         matches.sort()
         let candidates =
@@ -657,11 +651,11 @@ proc collectLazyDependenciesForRetry(graph: DepGraph): seq[Package] =
       if pkg.state == Error:
         continue
       for ver, rel in pkg.validVersions():
-        if not requirementMatches(req.query, ver, rel):
+        if not pkg.requirementMatches(req.query, ver, rel):
           continue
         var compatible = true
         for query in rootQueries.getOrDefault(req.url):
-          if not requirementMatches(query, ver, rel):
+          if not pkg.requirementMatches(query, ver, rel):
             compatible = false
             break
         if not compatible:

@@ -44,6 +44,13 @@ type
     h*: string
     orig*: CommitOrigin
 
+  RefKind* = enum
+    refMissing, refBranch, refTag, refCommit, refAmbiguous
+
+  ResolvedRef* = object
+    kind*: RefKind
+    target*: string
+
   VersionTag* = object
     c*: CommitHash
     v*: Version

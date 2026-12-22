@@ -82,7 +82,11 @@ When your root pin wins:
 
 - If your `.nimble` file has `requires "siwin#6e37ac8"`, Atlas uses that commit for
   transitive version constraints, explicit commit pins, and `#head` requests
-  for the same package. Use a full commit hash or an unambiguous abbreviation.
+  for the same package. Use a full commit hash or a unique abbreviation of
+  at least four hexadecimal digits.
+- If a branch or tag has the same name as a short hash, Atlas warns and uses
+  the named ref. Use the full hash to select the commit. If a short hash
+  matches multiple commits and has no matching named ref, use a longer hash.
 - Atlas warns when the chosen commit bypasses a requirement from a selected
   dependency or feature.
 - A pin in an enabled root feature works the same way. A disabled feature's pin
@@ -90,7 +94,7 @@ When your root pin wins:
 
 What still has to agree:
 
-- Atlas checks root requirements and transitive named branches against the chosen commit.
+- Atlas checks root requirements and transitive branches and tags against the chosen commit.
 - Two incompatible root requirements still conflict, including a root commit pin
   paired with a root `#head` that points elsewhere.
 - A commit pin means that exact commit, not any later commit containing it.
