@@ -78,7 +78,7 @@ What gets selected:
   not activate its dependencies or combine them with a newer release's requirements.
 - Feature dependencies apply only when their feature is enabled.
 
-When your root pin wins:
+### Root commit pins and overrides
 
 - If your project requires `siwin#6e37ac8` and a dependency requires `siwin#head`,
   Atlas uses your pinned commit for that repository. You can keep a known-good
@@ -86,19 +86,33 @@ When your root pin wins:
 - A pin in an enabled root feature works the same way. A disabled feature's pin
   has no effect.
 
-What still has to agree:
+Use `atlasOverrides` in the root `.nimble` file to deliberately replace a
+transitive version requirement or commit pin. For example, if `draw` requires
+a different version of `siwin`:
 
-- Transitive version bounds, named branches, and explicit commit hashes remain
-  binding. The root-pin override applies only to transitive `#head` requests.
+```nim
+requires "draw"
+const atlasOverrides = ["siwin#<full-commit-hash>"]
+```
+
+Each entry must specify a package name or URL and a full 40-digit Git commit
+hash. Atlas applies the override to matching transitive version requirements,
+commit pins and `#head` requests, including those in enabled features. It warns
+when the selected commit bypasses a requirement of a selected dependency.
+An override only affects packages reached through those transitive requirements.
+Atlas reads this constant only in the root manifest. Nimble treats it as an
+ordinary NimScript constant.
+
+- Atlas checks root requirements and transitive named branches against the chosen commit.
 - Two incompatible root requirements still conflict, including a root commit pin
   paired with a root `#head` that points elsewhere.
-- A commit pin means that exact commit, not any later commit containing it.
+- A commit pin requires an exact commit match.
 - If a full commit hash is missing locally, Atlas tries to fetch it by hash.
   An unavailable commit rules out the releases or enabled features that
   require it. If the requirement is mandatory, Atlas reports the conflict
   with the package and commit hash.
 
-When requirements conflict:
+### Requirement conflicts
 
 - Atlas reports the incompatible requirements and the packages or features that
   requested them where it can identify the cause.

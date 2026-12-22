@@ -161,11 +161,16 @@ proc requirementMatches*(query: VersionInterval; depVer: PackageVersion; depRel:
 
 proc effectiveRequirement(graph: DepGraph; owner: Package; dep: PkgUrl;
                           query: VersionInterval): VersionInterval =
-  ## A root commit pin takes precedence over a transitive moving #head.
-  ## Other constraints, including concrete transitive refs, remain binding.
   result = query
-  if owner.isRoot or not query.isSpecial or not query.isHead or
-      graph.root.isNil:
+  if owner.isRoot or graph.root.isNil:
+    return
+  if graph.commitOverrides.len > 0:
+    result = graph.commitOverrides.applyCommitOverride(owner, dep, query)
+    if result != query:
+      return
+
+  # Ordinary root commit pins also take precedence over a transitive #head.
+  if not query.isSpecial or not query.isHead:
     return
   var rootRelease: NimbleRelease
   for _, rel in graph.root.validVersions():
@@ -207,6 +212,23 @@ proc requirementDescription(req: RequiredDependency): string =
   result = req.source & " requires " & req.url.projectName & " " & $req.requestedQuery
   if $req.query != $req.requestedQuery:
     result.add " (using root pin " & $req.query & ")"
+
+proc reportCommitOverrides(graph: DepGraph) =
+  if graph.commitOverrides.len == 0:
+    return
+  for pkg in allActiveNodes(graph):
+    if not pkg.isRoot:
+      for req in graph.requiredDependencies(pkg, pkg.activeVersion,
+          pkg.activeNimbleRelease(), pkg.activeFeatures):
+        if req.query != req.requestedQuery and
+            graph.commitOverrides.getOrDefault(req.url, req.requestedQuery) == req.query and
+            req.url in graph.pkgs:
+          let dep = graph.pkgs[req.url]
+          if dep.active and not dep.activeVersion.isNil and
+              not requirementMatches(req.requestedQuery, dep.activeVersion,
+                dep.activeNimbleRelease()):
+            warn "atlas:resolved", "atlasOverrides replaced requirement:",
+              requirementDescription(req)
 
 proc loadedVersionSummary(graph: DepGraph; url: PkgUrl): string =
   if url notin graph.pkgs:
@@ -983,6 +1005,7 @@ proc solve*(graph: var DepGraph; form: Form, rerun: var bool) =
       return
 
     graph.activateRequiredDependencyFeatures()
+    graph.reportCommitOverrides()
 
     if ListVersions in context().flags and ListVersionsOff notin context().flags:
       printVersionSelections(graph, solution, form)

@@ -568,6 +568,97 @@ proc checkTransitiveBranchRemainsStrict() =
     doAssert not graph.root.active,
       "a named branch must not be discarded by a direct root commit pin"
 
+proc checkExplicitCommitOverride() =
+  const missingCommit = "1111111111111111111111111111111111111111"
+  withDir Workspace:
+    var overrideCommit: string
+    withDir "buildGraph/siwin":
+      exec("git switch -c patched " & oldSiwinCommit)
+      exec("git commit --allow-empty -m patched")
+      overrideCommit = gitHead()
+      exec("git switch master")
+    withDir "buildGraph/harddraw":
+      writeFile("harddraw.nimble", [
+        "version = \"1.1.0\"",
+        "feature \"render\":",
+        "  requires \"siwin#" & missingCommit & "\"",
+        ""
+      ].join("\n"))
+      exec("git add .")
+      exec("git commit -m require-missing-commit")
+      exec("git tag v1.1.0")
+
+    writeFile("ws_history_feasibility.nimble", [
+      "version = \"0.1.0\"",
+      "requires \"harddraw[render] >= 1.1.0\", \"semverdraw\"",
+      "const atlasOverrides = [\"siwin#" & overrideCommit & "\",",
+      "  \"unused#" & missingCommit & "\"]",
+      ""
+    ].join("\n"))
+
+    for eager in [false, true]:
+      removeDir("deps")
+      configureFixture(eager)
+      var nc = createUnfilledNimbleContext()
+      let errorsBefore = atlasErrors()
+      let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      doAssert atlasErrors() == errorsBefore
+      doAssert graph.root.active
+      let siwin = nc.createUrl("siwin")
+      doAssert graph.pkgs[siwin].activeVersion.commit.h == overrideCommit
+      doAssert graph.pkgs[nc.createUrl("harddraw")].activeFeatures == @["render"]
+      doAssert nc.createUrl("unused") notin graph.pkgs
+      for tag in nc.explicitVersions[siwin]:
+        doAssert tag.commit.h != missingCommit
+      let loaded = nc.loadJson(graph.toJsonGraph())
+      doAssert loaded.commitOverrides[siwin] == graph.commitOverrides[siwin]
+
+proc checkCommitOverrideScope() =
+  withDir Workspace:
+    let nimbleFile = "ws_history_feasibility.nimble"
+    let manifest = "version = \"0.1.0\"\n"
+    let overrideLine = "const atlasOverrides = [\"siwin#" & oldSiwinCommit & "\"]\n"
+    withDir "buildGraph/semverdraw":
+      let depFile = "semverdraw.nimble"
+      writeFile(depFile, readFile(depFile) & overrideLine)
+      exec("git commit -am ignored-override")
+      exec("git tag -f v1.0.0")
+
+    writeFile(nimbleFile, manifest & "requires \"semverdraw\"\n")
+    configureFixture(eager = false)
+    var nc = createUnfilledNimbleContext()
+    let errorsBefore = atlasErrors()
+    let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert atlasErrors() == errorsBefore
+    doAssert graph.pkgs[nc.createUrl("siwin")].activeVersion.commit.h == newSiwinCommit
+
+    for requirements in ["requires \"semverdraw\", \"siwin >= 2.0.0\"\n",
+                         "requires \"semverdraw\", \"branchdraw\"\n"]:
+      writeFile(nimbleFile, manifest & requirements & overrideLine)
+      nc = createUnfilledNimbleContext()
+      let errorsBefore = atlasErrors()
+      let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      doAssert atlasErrors() > errorsBefore
+      doAssert not graph.root.active
+
+proc checkInvalidCommitOverrides() =
+  withDir Workspace:
+    let manifest = "version = \"0.1.0\"\nrequires \"semverdraw\"\n"
+    for declaration in [
+        "[\"siwin#head\"]",
+        "[\"siwin#" & oldSiwinCommit[0..7] & "\"]",
+        "[\"siwin == 1.0.0\"]",
+        "[\"siwin#" & oldSiwinCommit & "\", \"siwin#" & newSiwinCommit & "\"]",
+        "[42]"]:
+      writeFile("ws_history_feasibility.nimble",
+        manifest & "const atlasOverrides = " & declaration & "\n")
+      configureFixture(eager = false)
+      var nc = createUnfilledNimbleContext()
+      let errorsBefore = atlasErrors()
+      let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+      doAssert atlasErrors() > errorsBefore
+      doAssert not graph.root.active
+
 suite "dependency history feasibility":
   test "excluded releases cannot activate a cross-version historical chain":
     createFixture()
@@ -663,3 +754,18 @@ suite "dependency history feasibility":
       removeDir(Workspace)
 
     checkTransitiveBranchRemainsStrict()
+
+  test "root atlasOverrides replaces transitive version and commit requirements":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkExplicitCommitOverride()
+
+  test "atlasOverrides applies only to transitive version and commit requirements":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkCommitOverrideScope()
+
+  test "atlasOverrides rejects invalid and conflicting commit pins":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkInvalidCommitOverrides()

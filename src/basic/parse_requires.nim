@@ -9,6 +9,8 @@ import reporters
 type
   NimbleFileInfo* = object
     requires*: seq[string]
+    atlasOverrides*: seq[string]
+    invalidAtlasOverrides*: bool
     features*: Table[string, seq[string]]
     name*: string
     author*: string
@@ -491,7 +493,7 @@ proc extract(n: PNode; conf: ConfigRef; currFeature: string; result: var NimbleF
   else:
     discard
 
-proc extractRequiresInfo*(nimbleFile: Path): NimbleFileInfo =
+proc extractRequiresInfo*(nimbleFile: Path; readOverrides = false): NimbleFileInfo =
   ## Extract the `requires` information from a Nimble file. This does **not**
   ## evaluate the Nimble file. Errors are produced on stderr/stdout and are
   ## formatted as the Nim compiler does it. The parser uses the Nim compiler
@@ -513,7 +515,17 @@ proc extractRequiresInfo*(nimbleFile: Path): NimbleFileInfo =
 
   if setupParser(parser, fileIdx, newIdentCache(), conf):
     defer: closeParser(parser)
-    extract(parseAll(parser), conf, "", result)
+    let body = parseAll(parser)
+    extract(body, conf, "", result)
+    if readOverrides:
+      var found = false
+      for section in body:
+        if section.kind == nkConstSection:
+          for declaration in section:
+            if declaration.kind == nkConstDef and isIdent(declaration[0], "atlasOverrides"):
+              if found or not extractStringSeq(declaration[^1], result.atlasOverrides):
+                result.invalidAtlasOverrides = true
+              found = true
   result.hasErrors = result.hasErrors or conf.errorCounter > 0
 
 type

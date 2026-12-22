@@ -1,5 +1,11 @@
 # Atlas changelog
 
+## 0.17.5
+
+- The root `.nimble` file can use `const atlasOverrides` to replace transitive
+  version requirements and commit pins with a full Git commit hash. Atlas warns
+  when the selected commit bypasses a dependency's requirement.
+
 ## 0.17.4
 
 - `atlas install -U` installs using the available dependency refs first.

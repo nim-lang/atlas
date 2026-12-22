@@ -71,7 +71,7 @@ proc processNimbleRelease*(
     let source = nimbleFiles[0]
     let nimbleFile = materializeNimbleFile(pkg, release.commit, source)
     try:
-      result = nc.parseNimbleFile(nimbleFile)
+      result = nc.parseNimbleFile(nimbleFile, readOverrides = pkg.isRoot)
     finally:
       if source.fromGit and fileExists($nimbleFile):
         removeFile($nimbleFile)
