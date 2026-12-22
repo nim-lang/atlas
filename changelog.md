@@ -2,9 +2,9 @@
 
 ## 0.17.5
 
-- The root `.nimble` file can use `const atlasOverrides` to replace transitive
-  version requirements and commit pins with a full Git commit hash. Atlas warns
-  when the selected commit bypasses a dependency's requirement.
+- A root `requires "pkg#commit"` can override transitive version requirements
+  and commit pins for that package. Atlas reports each bypassed requirement
+  with the selected commit.
 
 ## 0.17.4
 

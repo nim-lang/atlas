@@ -71,7 +71,7 @@ proc processNimbleRelease*(
     let source = nimbleFiles[0]
     let nimbleFile = materializeNimbleFile(pkg, release.commit, source)
     try:
-      result = nc.parseNimbleFile(nimbleFile, readOverrides = pkg.isRoot)
+      result = nc.parseNimbleFile(nimbleFile)
     finally:
       if source.fromGit and fileExists($nimbleFile):
         removeFile($nimbleFile)
@@ -85,13 +85,12 @@ proc addRelease(
   ## Parses one release candidate and appends it to the pending version list.
   ## The returned release version is normalized against tag or Nimble-file metadata.
   var pkgver = vtag.toPkgVer()
-  pkgver.vtag.isPinned = vtag.v.isCommit()
   trace pkg.url.projectName, "Adding Nimble version:", $vtag
   try:
     let release = nc.processNimbleRelease(pkg, vtag)
 
     if vtag.v.string == "" or
-        ((vtag.v.isHead() or vtag.v.isCommit()) and not pkg.isRoot and
+        ((vtag.v.isHead() or vtag.isPinned) and not pkg.isRoot and
           release.version.string != ""):
       pkgver.vtag.v = release.version
       if vtag.v.isHead():
@@ -242,7 +241,7 @@ proc loadPackageReleaseInfo*(
     for version in result.expandedExplicitVersions:
       if not version.commit.isEmpty() and version.toPkgVer() notin pkg.versions:
         var reused = false
-        if version.isTip or version.version.isCommit():
+        if version.isTip or version.isPinned:
           for existing, release in pkg.versions:
             if existing.commit == version.commit and existing.version.string.len > 0 and
                 existing.version.string[0] != '#':
@@ -251,7 +250,7 @@ proc loadPackageReleaseInfo*(
               # and parsing a release that would then be discarded.
               var vtag = existing.vtag
               vtag.isTip = version.isTip
-              vtag.isPinned = version.version.isCommit()
+              vtag.isPinned = version.isPinned
               result.releases.add((vtag.toPkgVer(), release))
               debug pkg.url.projectName, "reusing release at explicit commit:", $version.commit
               reused = true
@@ -261,7 +260,7 @@ proc loadPackageReleaseInfo*(
 
     var versionBases: Table[string, CommitHash]
     var versionRuns: seq[VersionRun]
-    if pendingVersions.anyIt(it.isTip or it.version.isCommit()):
+    if pendingVersions.anyIt(it.isTip or it.isPinned):
       let nimbleCommits = nc.collectNimbleVersions(pkg, repo)
       # Only the version bases are needed here, not distances for every
       # historical candidate. Compute distances for the requested releases below.
@@ -277,7 +276,7 @@ proc loadPackageReleaseInfo*(
           let releaseVersion = releases[0][1].version.string
           if version.isTip and versionBases.hasKey(releaseVersion):
             addCommitDistance(pkg, versionBases[releaseVersion], releases[0][0])
-          elif version.version.isCommit():
+          elif version.isPinned:
             let versionBase = findVersionBase(
               pkg, versionRuns, releases[0][1].version, version.commit)
             if not versionBase.isEmpty():

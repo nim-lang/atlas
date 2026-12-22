@@ -792,12 +792,13 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
   let query = vtag.version.string.substr(1)
   let isFullCommit = initCommitHash(query, FromNimbleFile).isFull()
 
-  template processSpecial(cc: string) =
+  template processSpecial(cc: string; expandCommit: bool) =
     let vtags = parseTaggedVersions(cc, requireVersions = false)
     if vtags.len() == 1:
       result.c = vtags[0].c
-      if vtag.version.string.substr(1) in result.c.h: # expand short commit hash to full hash
+      if expandCommit and vtag.version.isCommit and result.c.h.startsWith(query):
         result.v = Version("#" & $(result.c))
+        result.isPinned = true
     info repo.path, "expandSpecial: ", $vtag, "result:", repr result
 
   result = VersionTag(v: vtag.version, c: initCommitHash("", FromHead))
@@ -806,7 +807,7 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
     if cc.len == 0 and repo.remoteName.len > 0:
       cc = readGitRef(repo.path, "refs/remotes/" & repo.remoteName & "/" & query)
     if cc.len > 0:
-      processSpecial(cc)
+      processSpecial(cc, false)
       return
 
   let useTagMirror = not isFullCommit and repo.hasTagMirror()
@@ -815,7 +816,7 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
     let tagRef = atlasTagRefs(repo.remoteName) & "/" & tagName & "^{commit}"
     let (cc, status) = execQuiet(GitRevParse, repo.path, ["--verify", "--end-of-options", tagRef])
     if status == RES_OK:
-      processSpecial(cc)
+      processSpecial(cc, false)
       return
 
   # A bare rev-parse echoes a full hash even when its object is absent.
@@ -846,7 +847,7 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
           repo.path, repo.remoteName, repo.remoteRef, errorReportLevel, repo.isLocalOnly)
         (commit, status) = execQuiet(GitRevParse, repo.path, remoteArgs)
   if status == RES_OK:
-    processSpecial(commit)
+    processSpecial(commit, true)
   else:
     message(errorReportLevel, repo.path, "could not resolve special version to a commit:", $vtag.version)
 

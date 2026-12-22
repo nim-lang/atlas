@@ -78,41 +78,28 @@ What gets selected:
   not activate its dependencies or combine them with a newer release's requirements.
 - Feature dependencies apply only when their feature is enabled.
 
-### Root commit pins and overrides
+When your root pin wins:
 
-- If your project requires `siwin#6e37ac8` and a dependency requires `siwin#head`,
-  Atlas uses your pinned commit for that repository. You can keep a known-good
-  commit even when the repository's tip moves.
+- If your `.nimble` file has `requires "siwin#6e37ac8"`, Atlas uses that commit for
+  transitive version constraints, explicit commit pins, and `#head` requests
+  for the same package. Use a full commit hash or an unambiguous abbreviation.
+- Atlas warns when the chosen commit bypasses a requirement from a selected
+  dependency or feature.
 - A pin in an enabled root feature works the same way. A disabled feature's pin
   has no effect.
 
-Use `atlasOverrides` in the root `.nimble` file to deliberately replace a
-transitive version requirement or commit pin. For example, if `draw` requires
-a different version of `siwin`:
-
-```nim
-requires "draw"
-const atlasOverrides = ["siwin#<full-commit-hash>"]
-```
-
-Each entry must specify a package name or URL and a full 40-digit Git commit
-hash. Atlas applies the override to matching transitive version requirements,
-commit pins and `#head` requests, including those in enabled features. It warns
-when the selected commit bypasses a requirement of a selected dependency.
-An override only affects packages reached through those transitive requirements.
-Atlas reads this constant only in the root manifest. Nimble treats it as an
-ordinary NimScript constant.
+What still has to agree:
 
 - Atlas checks root requirements and transitive named branches against the chosen commit.
 - Two incompatible root requirements still conflict, including a root commit pin
   paired with a root `#head` that points elsewhere.
-- A commit pin requires an exact commit match.
+- A commit pin means that exact commit, not any later commit containing it.
 - If a full commit hash is missing locally, Atlas tries to fetch it by hash.
   An unavailable commit rules out the releases or enabled features that
   require it. If the requirement is mandatory, Atlas reports the conflict
   with the package and commit hash.
 
-### Requirement conflicts
+When requirements conflict:
 
 - Atlas reports the incompatible requirements and the packages or features that
   requested them where it can identify the cause.

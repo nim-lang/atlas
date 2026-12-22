@@ -12,11 +12,12 @@ proc pkg(name: string; root = false): Package =
   Package(url: nc.createUrl("https://example.com/" & name), isRoot: root, state: Processed)
 
 proc release(p: Package; version, commit: string;
-             requirements: openArray[(Package, string)] = []): NimbleRelease =
+             requirements: openArray[(Package, string)] = [];
+             pinned = false): NimbleRelease =
   result = NimbleRelease(version: Version(version), status: Normal)
   for (dep, requirement) in requirements:
     result.requirements.add (dep.url, query(requirement))
-  p.versions[VersionTag(v: Version(version),
+  p.versions[VersionTag(v: Version(version), isPinned: pinned,
     c: initCommitHash(commit, FromNone)).toPkgVer()] = result
 
 proc graph(root: Package; dependencies: varargs[Package]): DepGraph =
@@ -32,7 +33,7 @@ suite "dependency conflict diagnostics":
     let root = pkg("app", root = true)
     let siwin = pkg("siwin")
     let ui = pkg("ui")
-    discard siwin.release("1.0.0", "abcdef123456")
+    discard siwin.release("1.0.0", "abcdef123456", pinned = true)
     discard siwin.release("2.0.0", "fedcba654321")
   teardown:
     setContext(oldContext)
@@ -58,20 +59,27 @@ suite "dependency conflict diagnostics":
     check "requires siwin #abcdef" in explanation
     check "requires siwin >= 2.0.0" in explanation
 
-  test "all required consumer releases conflict with the root pin":
-    discard root.release("0.1.0", "root", [(siwin, "#abcdef"), (ui, ">= 1.0.0")])
+  test "a root version requirement preserves transitive constraints":
+    discard root.release("0.1.0", "root", [(siwin, "1.0.0"), (ui, ">= 1.0.0")])
     discard ui.release("1.0.0", "ui1", [(siwin, "#fedcba")])
     discard ui.release("2.0.0", "ui2", [(siwin, ">= 2.0.0")])
     let g = graph(root, siwin, ui)
     let explanation = g.findDependencyConflict().join("\n")
     check "no compatible release of ui" in explanation
-    check "(root) requires siwin #abcdef" in explanation
+    check "(root) requires siwin 1.0.0" in explanation
     check "ui 1.0.0@- requires siwin #fedcba" in explanation
     check "ui 2.0.0@- requires siwin >= 2.0.0" in explanation
-    check ui.versions.len == 2 # Diagnostics must not alter the solver's choices.
+
+  test "both consumer releases can use the root commit pin":
+    discard root.release("0.1.0", "root", [(siwin, "#abcdef"), (ui, ">= 1.0.0")])
+    discard ui.release("1.0.0", "ui1", [(siwin, "#fedcba")])
+    discard ui.release("2.0.0", "ui2", [(siwin, ">= 2.0.0")])
+    let g = graph(root, siwin, ui)
+    check g.findDependencyConflict().len == 0
+    check ui.versions.len == 2
 
   test "a historical incompatible pin does not poison a valid alternative":
-    discard root.release("0.1.0", "root", [(siwin, "#abcdef"), (ui, "*")])
+    discard root.release("0.1.0", "root", [(siwin, "1.0.0"), (ui, "*")])
     discard ui.release("1.0.0", "ui1", [(siwin, "#fedcba")])
     discard ui.release("2.0.0", "ui2", [(siwin, "#abcdef")])
     var g = graph(root, siwin, ui)
@@ -109,19 +117,19 @@ suite "dependency conflict diagnostics":
     check g.findDependencyConflict().len == 0
 
   test "dependency-requested features identify the root and feature conflict":
-    let app = root.release("0.1.0", "root", [(siwin, "#abcdef"), (ui, "*")])
+    let app = root.release("0.1.0", "root", [(siwin, "1.0.0"), (ui, "*")])
     app.reqsByFeatures[ui.url] = toHashSet(["render"])
     let renderer = ui.release("1.0.0", "ui1")
     renderer.features["render"] = @[(siwin.url, query("#fedcba"))]
     let g = graph(root, siwin, ui)
     let explanation = g.findDependencyConflict().join("\n")
-    check "(root) requires siwin #abcdef" in explanation
+    check "(root) requires siwin 1.0.0" in explanation
     check "feature render requires siwin #fedcba" in explanation
 
   test "new feature demands revisit an already expanded package":
     let later = pkg("later")
     discard root.release("0.1.0", "root",
-      [(ui, "*"), (later, "*"), (siwin, "#abcdef")])
+      [(ui, "*"), (later, "*"), (siwin, "1.0.0")])
     let renderer = ui.release("1.0.0", "ui1")
     renderer.features["render"] = @[(siwin.url, query("#fedcba"))]
     let requester = later.release("1.0.0", "later1", [(ui, "*")])

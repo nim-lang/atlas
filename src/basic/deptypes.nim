@@ -70,7 +70,6 @@ type
     mode*: TraversalMode
     root*: Package
     pkgs*: OrderedTable[PkgUrl, Package]
-    commitOverrides*: Table[PkgUrl, VersionInterval]
 
   TraversalMode* = enum
     AllReleases,
@@ -82,13 +81,6 @@ const
   UnknownReqs* = 1
 
   FileWorkspace* = "file://"
-
-proc applyCommitOverride*(overrides: Table[PkgUrl, VersionInterval]; owner: Package;
-                          dep: PkgUrl; query: VersionInterval): VersionInterval =
-  result = query
-  if overrides.len > 0 and not owner.isRoot and
-      (not query.isSpecial or query.isHead or Version(query.versionKey).isCommit):
-    result = overrides.getOrDefault(dep, query)
 
 proc toPkgVer*(vtag: VersionTag): PackageVersion =
   result = PackageVersion(vtag: vtag)

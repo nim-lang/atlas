@@ -56,22 +56,9 @@ proc processRequirement(nc: var NimbleContext;
         for feature in reqsByFeatures:
           result.reqsByFeatures.mgetOrPut(url, initHashSet[string]()).incl(feature)
 
-proc registerCommitOverride(nc: var NimbleContext; entry: string) =
-  let (name, features, verIdx) = extractRequirementName(entry)
-  let pin = entry[verIdx..^1].strip()
-  if features.len > 0 or pin.len != 41 or pin[0] != '#' or
-      not pin.substr(1).toLowerAscii().isLowerAlphaNum():
-    raise newException(ValueError, "atlasOverrides requires a package and a full Git commit: " &
-      entry)
-  let url = nc.createUrl(name)
-  let query = createQueryEq(Version(pin.toLowerAscii()))
-  if url in nc.commitOverrides and nc.commitOverrides[url] != query:
-    raise newException(ValueError, "conflicting atlasOverrides entries for " & $url)
-  nc.commitOverrides[url] = query
-
-proc parseNimbleFile*(nc: var NimbleContext; nimbleFile: Path;
-                      readOverrides = false): NimbleRelease =
-  let nimbleInfo = extractRequiresInfo(nimbleFile, readOverrides)
+proc parseNimbleFile*(nc: var NimbleContext;
+                      nimbleFile: Path): NimbleRelease =
+  let nimbleInfo = extractRequiresInfo(nimbleFile)
   # let nimbleHash = secureHashFile($nimbleFile)
 
   result = NimbleRelease(
@@ -104,16 +91,6 @@ proc parseNimbleFile*(nc: var NimbleContext; nimbleFile: Path;
     discard result.features.mgetOrPut(feature, @[])
     for req in reqs:
       processRequirement(nc, nimbleFile, req, feature, result)
-
-  if nimbleInfo.invalidAtlasOverrides:
-    error nimbleFile, "atlasOverrides must be declared once as a constant list of strings"
-    result.status = HasBrokenNimbleFile
-  for entry in nimbleInfo.atlasOverrides:
-    try:
-      nc.registerCommitOverride(entry.strip())
-    except ValueError, IOError, OSError:
-      error nimbleFile, getCurrentExceptionMsg()
-      result.status = HasBrokenNimbleFile
 
 proc genRequiresLine(u: string): string =
   result = "requires \"$1\"\n" % u.escape("", "")

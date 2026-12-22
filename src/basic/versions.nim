@@ -66,7 +66,7 @@ proc `$`*(c: CommitHash): string =
 
 const
   ValidChars = {'a'..'f', '0'..'9'}
-  MinCommitLen = len("#baca3")
+  MinCommitLen = len("#abcd")
 
 proc isLowerAlphaNum*(s: string): bool =
   for c in s:
@@ -363,6 +363,8 @@ proc hash*(a: VersionInterval): Hash {.inline.} = hashes.hash(a)
 proc isHead*(a: VersionInterval): bool {.inline.} = a.a.v.isHead
 proc isSpecial*(a: VersionInterval): bool {.inline.} = a.a.v.isSpecial
 proc isInterval*(a: VersionInterval): bool {.inline.} = a.isInterval
+proc isCommit*(a: VersionInterval): bool {.inline.} =
+  not a.isInterval and a.a.r == verEq and a.a.v.isCommit
 
 proc parseVer(s: string; start: var int): Version =
   if start < s.len and s[start] == '#':

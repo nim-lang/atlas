@@ -159,18 +159,39 @@ proc requirementMatches*(query: VersionInterval; depVer: PackageVersion; depRel:
   else:
     result = query.matches(depRel.version)
 
+proc isNamedRef(pkg: Package; query: VersionInterval): bool =
+  if not pkg.isNil:
+    let refName = Version(query.versionKey)
+    for ver, _ in pkg.validVersions():
+      if ver.version == refName and not ver.vtag.isPinned:
+        return true
+
+proc resolvedCommitPin(pkg: Package; query: VersionInterval): VersionInterval =
+  if pkg.isNil or not query.isCommit:
+    return
+  let prefix = query.versionKey.substr(1)
+  var commit = ""
+  var pinned = false
+  for ver, _ in pkg.validVersions():
+    if ver.version == Version(query.versionKey) and not ver.vtag.isPinned:
+      return
+    if ver.commit.h.startsWith(prefix):
+      if commit.len > 0 and commit != ver.commit.h:
+        return
+      commit = ver.commit.h
+      pinned = pinned or ver.vtag.isPinned
+  if pinned:
+    result = createQueryEq(Version("#" & commit))
+
 proc effectiveRequirement(graph: DepGraph; owner: Package; dep: PkgUrl;
                           query: VersionInterval): VersionInterval =
+  ## Root commit pins take precedence over transitive version and commit queries.
   result = query
   if owner.isRoot or graph.root.isNil:
     return
-  if graph.commitOverrides.len > 0:
-    result = graph.commitOverrides.applyCommitOverride(owner, dep, query)
-    if result != query:
-      return
-
-  # Ordinary root commit pins also take precedence over a transitive #head.
-  if not query.isSpecial or not query.isHead:
+  let depPkg = graph.pkgs.getOrDefault(dep)
+  if query.isSpecial and not query.isHead and
+      (not query.isCommit or depPkg.isNamedRef(query)):
     return
   var rootRelease: NimbleRelease
   for _, rel in graph.root.validVersions():
@@ -182,13 +203,17 @@ proc effectiveRequirement(graph: DepGraph; owner: Package; dep: PkgUrl;
     return
 
   for (url, requirement) in rootRelease.requirements:
-    if url == dep and requirement.isSpecial and Version($requirement).isCommit:
-      return requirement
+    if url == dep:
+      let pin = resolvedCommitPin(depPkg, requirement)
+      if pin.isSpecial:
+        return pin
   for feature, reqs in rootRelease.features:
     if hasContextFeature(graph.root, rootRelease, feature):
       for (url, requirement) in reqs:
-        if url == dep and requirement.isSpecial and Version($requirement).isCommit:
-          return requirement
+        if url == dep:
+          let pin = resolvedCommitPin(depPkg, requirement)
+          if pin.isSpecial:
+            return pin
 
 type
   RequiredDependency = tuple[url: PkgUrl, query: VersionInterval, source: string,
@@ -214,20 +239,20 @@ proc requirementDescription(req: RequiredDependency): string =
     result.add " (using root pin " & $req.query & ")"
 
 proc reportCommitOverrides(graph: DepGraph) =
-  if graph.commitOverrides.len == 0:
+  let rootRelease = graph.root.activeNimbleRelease()
+  if rootRelease.isNil or not graph.requiredDependencies(graph.root,
+      graph.root.activeVersion, rootRelease, graph.root.activeFeatures).anyIt(it.query.isCommit):
     return
   for pkg in allActiveNodes(graph):
     if not pkg.isRoot:
       for req in graph.requiredDependencies(pkg, pkg.activeVersion,
           pkg.activeNimbleRelease(), pkg.activeFeatures):
-        if req.query != req.requestedQuery and
-            graph.commitOverrides.getOrDefault(req.url, req.requestedQuery) == req.query and
-            req.url in graph.pkgs:
+        if req.query != req.requestedQuery and req.url in graph.pkgs:
           let dep = graph.pkgs[req.url]
           if dep.active and not dep.activeVersion.isNil and
               not requirementMatches(req.requestedQuery, dep.activeVersion,
                 dep.activeNimbleRelease()):
-            warn "atlas:resolved", "atlasOverrides replaced requirement:",
+            warn "atlas:resolved", "root commit pin replaced requirement:",
               requirementDescription(req)
 
 proc loadedVersionSummary(graph: DepGraph; url: PkgUrl): string =

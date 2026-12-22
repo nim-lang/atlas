@@ -103,15 +103,11 @@ proc registerReleaseDependencies(
   if release.status != Normal:
     return
 
-  template registerExplicit(pkgUrl: PkgUrl; original: VersionInterval) =
-    let interval = nc.commitOverrides.applyCommitOverride(pkg, pkgUrl, original)
+  for pkgUrl, interval in items(release.requirements):
     if interval.isSpecial:
       let commit = interval.extractSpecificCommit()
-      nc.explicitVersions.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).incl(
-        VersionTag(v: Version($interval), c: commit))
+      nc.explicitVersions.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).incl(VersionTag(v: Version($(interval)), c: commit))
 
-  for pkgUrl, interval in items(release.requirements):
-    registerExplicit(pkgUrl, interval)
     let state = childDependencyState(pkg, deferChildDeps)
     if pkgUrl notin nc.packageToDependency:
       debug pkg.url.projectName, "Found new pkg:", pkgUrl.projectName, "url:", $pkgUrl.url, "projectName:", $pkgUrl.projectName, "state:", $state
@@ -126,7 +122,9 @@ proc registerReleaseDependencies(
     for pkgUrl, interval in items(rq):
       # Collect candidates even before a feature is requested. Another
       # dependency can enable it through a Nimble requirement.
-      registerExplicit(pkgUrl, interval)
+      if interval.isSpecial:
+        let commit = interval.extractSpecificCommit()
+        nc.explicitVersions.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).incl(VersionTag(v: Version($(interval)), c: commit))
       if pkgUrl notin nc.packageToDependency:
         let state =
           if not hasRequestedFeature(pkg.url.shortName, pkg.url.projectName,
@@ -186,7 +184,7 @@ proc traverseDependency*(
         for existing in versionsAtCommit:
           if existing.version.string.len == 0 or existing.version.string[0] != '#':
             existing.vtag.isTip = true
-          elif existing.version.isHead() or existing.version.isCommit():
+          elif existing.version.isHead() or existing.vtag.isPinned:
             pkg.versions.del(existing)
         if hasRegularVersion:
           continue
@@ -194,7 +192,7 @@ proc traverseDependency*(
         for existing in versionsAtCommit:
           if existing.version.string.len == 0 or existing.version.string[0] != '#':
             existing.vtag.isPinned = true
-          elif existing.version.isHead() or existing.version.isCommit():
+          elif existing.version.isHead() or existing.vtag.isPinned:
             pkg.versions.del(existing)
         if hasRegularVersion:
           continue
@@ -446,7 +444,6 @@ proc expandGraph*(
   var root = Package(url: url, isRoot: true, isFork: isForkUrl(nc, url))
 
   result = DepGraph(root: root, mode: mode)
-  nc.commitOverrides.clear()
   nc.packageToDependency[root.url] = root
 
   # Explicit-version traversal can discover additional dependencies.
@@ -470,5 +467,4 @@ proc expandGraph*(
     graphChanged = nc.packageToDependency.len != pkgCountBeforeExplicit or
       nc.explicitVersions.len != explicitCountBeforeExplicit
 
-  result.commitOverrides = nc.commitOverrides
   info "atlas:expand", "Finished expanding packages for:", $root.projectName

@@ -11,7 +11,6 @@ type
     urlToUrl: OrderedTable[string, PkgUrl]
     urlToName: OrderedTable[PkgUrl, string]
     explicitVersions*: OrderedTable[PkgUrl, HashSet[VersionTag]]
-    commitOverrides*: Table[PkgUrl, VersionInterval]
     nameOverrides*: Patterns
     urlOverrides*: Patterns
     hasPackageList*: bool
