@@ -85,13 +85,12 @@ proc addRelease(
   ## Parses one release candidate and appends it to the pending version list.
   ## The returned release version is normalized against tag or Nimble-file metadata.
   var pkgver = vtag.toPkgVer()
-  pkgver.vtag.isPinned = vtag.v.isCommit()
   trace pkg.url.projectName, "Adding Nimble version:", $vtag
   try:
     let release = nc.processNimbleRelease(pkg, vtag)
 
     if vtag.v.string == "" or
-        ((vtag.v.isHead() or vtag.v.isCommit()) and not pkg.isRoot and
+        ((vtag.v.isHead() or vtag.isPinned) and not pkg.isRoot and
           release.version.string != ""):
       pkgver.vtag.v = release.version
       if vtag.v.isHead():
@@ -184,6 +183,13 @@ proc deduplicateReleases(
   for (ver, rel) in versions:
     result.add((ver, uniqueReleases[rel]))
 
+proc resolveExplicitRef(pkg: Package; repo: var RepoMetadata; version: VersionTag): VersionTag =
+  # Record the Git result before release filtering, including broken manifests.
+  var resolved: ResolvedRef
+  result = gitops.expandSpecial(repo, version, resolved, Debug)
+  if not version.v.isHead:
+    pkg.resolvedRefs[version.v.string] = resolved
+
 proc loadPackageReleaseInfo*(
     nc: var NimbleContext;
     pkg: var Package,
@@ -234,7 +240,7 @@ proc loadPackageReleaseInfo*(
     # Explicit refs discovered in historical releases are candidates. The solver
     # reports any unsatisfied requirements that affect resolution.
     for version in mitems(result.expandedExplicitVersions):
-      let vtag = gitops.expandSpecial(repo, vtag = version, errorReportLevel = Debug)
+      let vtag = pkg.resolveExplicitRef(repo, version)
       version = vtag
       debug pkg.url.projectName, "explicit version:", $version, "vtag:", repr vtag
 
@@ -242,7 +248,7 @@ proc loadPackageReleaseInfo*(
     for version in result.expandedExplicitVersions:
       if not version.commit.isEmpty() and version.toPkgVer() notin pkg.versions:
         var reused = false
-        if version.isTip or version.version.isCommit():
+        if version.isTip or version.isPinned:
           for existing, release in pkg.versions:
             if existing.commit == version.commit and existing.version.string.len > 0 and
                 existing.version.string[0] != '#':
@@ -251,7 +257,7 @@ proc loadPackageReleaseInfo*(
               # and parsing a release that would then be discarded.
               var vtag = existing.vtag
               vtag.isTip = version.isTip
-              vtag.isPinned = version.version.isCommit()
+              vtag.isPinned = version.isPinned
               result.releases.add((vtag.toPkgVer(), release))
               debug pkg.url.projectName, "reusing release at explicit commit:", $version.commit
               reused = true
@@ -261,7 +267,7 @@ proc loadPackageReleaseInfo*(
 
     var versionBases: Table[string, CommitHash]
     var versionRuns: seq[VersionRun]
-    if pendingVersions.anyIt(it.isTip or it.version.isCommit()):
+    if pendingVersions.anyIt(it.isTip or it.isPinned):
       let nimbleCommits = nc.collectNimbleVersions(pkg, repo)
       # Only the version bases are needed here, not distances for every
       # historical candidate. Compute distances for the requested releases below.
@@ -277,7 +283,7 @@ proc loadPackageReleaseInfo*(
           let releaseVersion = releases[0][1].version.string
           if version.isTip and versionBases.hasKey(releaseVersion):
             addCommitDistance(pkg, versionBases[releaseVersion], releases[0][0])
-          elif version.version.isCommit():
+          elif version.isPinned:
             let versionBase = findVersionBase(
               pkg, versionRuns, releases[0][1].version, version.commit)
             if not versionBase.isEmpty():
@@ -292,7 +298,7 @@ proc loadPackageReleaseInfo*(
 
       debug pkg.url.projectName, "nimble explicit versions:", $explicitVersions
       for version in explicitVersions:
-        let vtag = gitops.expandSpecial(repo, vtag = version, errorReportLevel = Debug)
+        let vtag = pkg.resolveExplicitRef(repo, version)
         if not vtag.commit.isEmpty() and not uniqueCommits.containsOrIncl(vtag.commit):
           discard result.releases.addRelease(nc, pkg, vtag)
 
