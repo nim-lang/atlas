@@ -797,3 +797,31 @@ suite "dependency history feasibility":
     createFixture()
     defer: removeDir(Workspace)
     checkBrokenTransitiveBranch()
+
+  test "late branch requirements remain binding in either root order":
+    createFixture()
+    defer: removeDir(Workspace)
+    withDir Workspace:
+      withDir "buildGraph/siwin":
+        exec("git branch dead " & oldSiwinCommit)
+      var consumer: string
+      withDir "buildGraph/semverdraw":
+        # Only the untagged commit introduces the branch requirement.
+        writePackage("semverdraw", "1.1.0", ["siwin#dead"])
+        exec("git commit -am untagged")
+        consumer = gitHead()
+        commitRelease("semverdraw", "2.0.0")
+
+      let sharedPin = "siwin#" & newSiwinCommit
+      let consumerPin = "semverdraw#" & consumer
+      for order in [[sharedPin, consumerPin], [consumerPin, sharedPin]]:
+        writePackage("ws_history_feasibility", "0.1.0", order)
+        configureFixture(eager = true)
+        var nc = createUnfilledNimbleContext()
+        let errorsBefore = atlasErrors()
+        let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+        doAssert not graph.root.active
+        doAssert atlasErrors() > errorsBefore
+        let dep = graph.pkgs[nc.createUrl("siwin")]
+        doAssert dep.resolvedRefs["#dead"].kind == refBranch
+        doAssert dep.resolvedRefs["#dead"].target == oldSiwinCommit

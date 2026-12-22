@@ -95,6 +95,7 @@ When your root pin wins:
 What still has to agree:
 
 - Atlas checks root requirements and transitive branches and tags against the chosen commit.
+  This includes refs discovered in untagged commits, regardless of root requirement order.
 - Two incompatible root requirements still conflict, including a root commit pin
   paired with a root `#head` that points elsewhere.
 - A commit pin means that exact commit, not any later commit containing it.
