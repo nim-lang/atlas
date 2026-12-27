@@ -784,20 +784,34 @@ proc shortToCommit*(path: Path, short: CommitHash): CommitHash =
     if vtags.len() == 1:
       result = vtags[0].c
 
-proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
+proc countMatchingObjects(path: Path; prefix: string): int =
+  let (output, status) = execQuiet(GitRevParse, path, ["--disambiguate=" & prefix])
+  if status == RES_OK:
+    for line in output.splitLines():
+      if line.startsWith(prefix) and line.isLowerAlphaNum():
+        inc result
+
+proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag; resolved: var ResolvedRef;
                     errorReportLevel: MsgKind = Warning): VersionTag =
+  resolved = ResolvedRef()
   if vtag.version.isHead():
     return findOriginTip(repo, errorReportLevel)
 
   let query = vtag.version.string.substr(1)
   let isFullCommit = initCommitHash(query, FromNimbleFile).isFull()
+  let shortHex = vtag.version.isCommit and query.len < 40
 
-  template processSpecial(cc: string) =
+  template processSpecial(cc: string; refKind: RefKind) =
     let vtags = parseTaggedVersions(cc, requireVersions = false)
     if vtags.len() == 1:
       result.c = vtags[0].c
-      if vtag.version.string.substr(1) in result.c.h: # expand short commit hash to full hash
+      resolved = ResolvedRef(kind: refKind, target: result.c.h)
+      if refKind == refCommit:
         result.v = Version("#" & $(result.c))
+        result.isPinned = true
+      elif shortHex and countMatchingObjects(repo.path, query) > 0:
+        warn repo.path, "ambiguous Git ref", $vtag.version,
+          "using named ref at", result.c.h, "use a full hash to pin a commit"
     info repo.path, "expandSpecial: ", $vtag, "result:", repr result
 
   result = VersionTag(v: vtag.version, c: initCommitHash("", FromHead))
@@ -806,21 +820,27 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
     if cc.len == 0 and repo.remoteName.len > 0:
       cc = readGitRef(repo.path, "refs/remotes/" & repo.remoteName & "/" & query)
     if cc.len > 0:
-      processSpecial(cc)
+      processSpecial(cc, refBranch)
       return
 
   let useTagMirror = not isFullCommit and repo.hasTagMirror()
-  if useTagMirror:
-    let tagName = if query.startsWith("refs/tags/"): query.substr("refs/tags/".len) else: query
-    let tagRef = atlasTagRefs(repo.remoteName) & "/" & tagName & "^{commit}"
+  let tagName = if query.startsWith("refs/tags/"): query.substr("refs/tags/".len) else: query
+  if useTagMirror or (not isFullCommit and readGitRef(repo.path, "refs/tags/" & tagName).len > 0):
+    let tagBase = if useTagMirror: atlasTagRefs(repo.remoteName) else: "refs/tags"
+    let tagRef = tagBase & "/" & tagName & "^{commit}"
     let (cc, status) = execQuiet(GitRevParse, repo.path, ["--verify", "--end-of-options", tagRef])
     if status == RES_OK:
-      processSpecial(cc)
+      processSpecial(cc, refTag)
       return
 
   # A bare rev-parse echoes a full hash even when its object is absent.
   let verifyArgs = ["--verify", "--end-of-options", query & "^{commit}"]
   var (commit, status) = execQuiet(GitRevParse, repo.path, verifyArgs)
+  var kind = if isFullCommit or shortHex: refCommit else: refBranch
+  if status != RES_OK and shortHex and countMatchingObjects(repo.path, query) > 1:
+    resolved.kind = refAmbiguous
+    warn repo.path, "ambiguous commit abbreviation", $vtag.version, "use a longer hash"
+    return
   if status == RES_OK and useTagMirror:
     let (refName, _) = execQuiet(GitRevParse, repo.path,
       ["--symbolic-full-name", "--verify", "--end-of-options", query])
@@ -838,6 +858,7 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
       if fetchStatus == RES_OK:
         (commit, status) = execQuiet(GitRevParse, repo.path, verifyArgs)
     else:
+      kind = refBranch
       let remoteArgs = ["--verify", "--end-of-options", repo.remoteName & "/" & query & "^{commit}"]
       (commit, status) = execQuiet(GitRevParse, repo.path, remoteArgs)
       if status != RES_OK and fetchRemoteHeadsOnDemand(repo.path, repo.remoteName, Debug):
@@ -846,9 +867,14 @@ proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag,
           repo.path, repo.remoteName, repo.remoteRef, errorReportLevel, repo.isLocalOnly)
         (commit, status) = execQuiet(GitRevParse, repo.path, remoteArgs)
   if status == RES_OK:
-    processSpecial(commit)
+    processSpecial(commit, kind)
   else:
     message(errorReportLevel, repo.path, "could not resolve special version to a commit:", $vtag.version)
+
+proc expandSpecial*(repo: var RepoMetadata; vtag: VersionTag;
+                    errorReportLevel: MsgKind = Warning): VersionTag =
+  var resolved: ResolvedRef
+  result = expandSpecial(repo, vtag, resolved, errorReportLevel)
 
 proc expandSpecial*(path: Path; origin = "origin"; vtag: VersionTag, errorReportLevel: MsgKind = Warning): VersionTag =
   var repo = loadRepoMetadata(path, origin, errorReportLevel = errorReportLevel)

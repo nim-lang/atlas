@@ -20,6 +20,7 @@ type
     url*: PkgUrl
     state*: PackageState
     versions*: OrderedTable[PackageVersion, NimbleRelease]
+    resolvedRefs*: Table[string, ResolvedRef]
     activeVersion*: PackageVersion
     activeFeatures*: seq[string]
     module*: string

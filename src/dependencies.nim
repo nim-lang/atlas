@@ -184,7 +184,7 @@ proc traverseDependency*(
         for existing in versionsAtCommit:
           if existing.version.string.len == 0 or existing.version.string[0] != '#':
             existing.vtag.isTip = true
-          elif existing.version.isHead() or existing.version.isCommit():
+          elif existing.version.isHead() or existing.vtag.isPinned:
             pkg.versions.del(existing)
         if hasRegularVersion:
           continue
@@ -192,7 +192,7 @@ proc traverseDependency*(
         for existing in versionsAtCommit:
           if existing.version.string.len == 0 or existing.version.string[0] != '#':
             existing.vtag.isPinned = true
-          elif existing.version.isHead() or existing.version.isCommit():
+          elif existing.version.isHead() or existing.vtag.isPinned:
             pkg.versions.del(existing)
         if hasRegularVersion:
           continue
@@ -446,25 +446,26 @@ proc expandGraph*(
   result = DepGraph(root: root, mode: mode)
   nc.packageToDependency[root.url] = root
 
-  # Explicit-version traversal can discover additional dependencies.
-  # Re-run package processing until no new packages are introduced.
-  var graphChanged = true
-  while graphChanged:
-    graphChanged = false
+  # An explicit release can introduce a new ref for a package already visited
+  # in this pass. Resolve each (package, ref) once per graph expansion.
+  var visited: Table[PkgUrl, HashSet[VersionTag]]
+  while true:
     result.processPendingPackages(nc, root, mode, onClone, deferChildDeps)
 
-    let pkgCountBeforeExplicit = nc.packageToDependency.len
-    let explicitCountBeforeExplicit = nc.explicitVersions.len
-    debug "atlas:expandGraph", "Processing explicit versions count: ", $nc.explicitVersions.len()
+    var progressed = false
     for pkgUrl in nc.explicitVersions.keys().toSeq():
-      let versions = nc.explicitVersions[pkgUrl]
-      info pkgUrl.projectName, "explicit versions: ", versions.toSeq().mapIt($it).join(", ")
-      if pkgUrl in nc.packageToDependency:
-        var pkg = nc.packageToDependency[pkgUrl]
-        if pkg.state == Processed:
-          nc.traverseDependency(pkg, ExplicitVersions, versions.toSeq(), deferChildDeps=deferChildDeps)
-
-    graphChanged = nc.packageToDependency.len != pkgCountBeforeExplicit or
-      nc.explicitVersions.len != explicitCountBeforeExplicit
+      var pkg = nc.packageToDependency.getOrDefault(pkgUrl)
+      if pkg.isNil or pkg.state != Processed:
+        continue
+      var pending: seq[VersionTag]
+      for version in nc.explicitVersions[pkgUrl]:
+        if not visited.mgetOrPut(pkgUrl, initHashSet[VersionTag]()).containsOrIncl(version):
+          pending.add version
+      if pending.len > 0:
+        info pkgUrl.projectName, "explicit versions: ", pending.mapIt($it).join(", ")
+        nc.traverseDependency(pkg, ExplicitVersions, pending, deferChildDeps=deferChildDeps)
+        progressed = true
+    if not progressed:
+      break
 
   info "atlas:expand", "Finished expanding packages for:", $root.projectName

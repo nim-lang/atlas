@@ -1,6 +1,6 @@
 import std/[os, osproc, sets, strutils, terminal, unittest]
 
-import basic/[compiledpatterns, context, deptypes, nimblecontext, reporters,
+import basic/[compiledpatterns, context, deptypes, gitops, nimblecontext, reporters,
               versions]
 import dependencies
 import depgraphs
@@ -454,7 +454,7 @@ proc checkRootPinOverridesTransitiveHead() =
     doAssert siwin.activeVersion.commit.h == oldSiwinCommit,
       "the direct root commit pin must override a transitive #head request"
 
-proc checkTransitiveCommitRemainsStrict() =
+proc checkRootPinOverridesTransitiveCommit() =
   withDir Workspace:
     removeDir("deps")
     writeFile("ws_history_feasibility.nimble", [
@@ -468,9 +468,10 @@ proc checkTransitiveCommitRemainsStrict() =
     var nc = createUnfilledNimbleContext()
     let errorsBefore = atlasErrors()
     let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
-    doAssert atlasErrors() > errorsBefore
-    doAssert not graph.root.active,
-      "a different explicit transitive hash must still conflict with the root pin"
+    doAssert atlasErrors() == errorsBefore
+    doAssert graph.root.active
+    doAssert graph.pkgs[nc.createUrl("harddraw")].activeFeatures == @["render"]
+    doAssert graph.pkgs[nc.createUrl("siwin")].activeVersion.commit.h == oldSiwinCommit
 
 proc checkDisabledRootFeaturePinDoesNotOverrideHead() =
   withDir Workspace:
@@ -532,23 +533,136 @@ proc checkDirectRootHeadRemainsStrict() =
     doAssert not graph.root.active,
       "a direct root #head must conflict with a different transitive commit"
 
-proc checkTransitiveSemverRemainsBinding() =
+proc checkRootPinOverridesTransitiveSemver() =
   withDir Workspace:
     removeDir("deps")
+    var patchedCommit, shortPin: string
+    withDir "buildGraph/siwin":
+      exec("git switch -c patched " & oldSiwinCommit)
+      exec("git commit --allow-empty -m patched")
+      patchedCommit = gitHead()
+      shortPin = execProcess("git rev-parse --short=4 HEAD").strip()
+      exec("git switch master")
     writeFile("ws_history_feasibility.nimble", [
       "version = \"0.1.0\"",
-      "requires \"siwin#" & oldSiwinCommit[0..7] & "\"",
+      "requires \"siwin#" & shortPin & "\"",
       "requires \"semverdraw\"",
       ""
     ].join("\n"))
-    configureFixture(eager = true)
+    configureFixture(eager = false)
 
     var nc = createUnfilledNimbleContext()
     let errorsBefore = atlasErrors()
     let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert atlasErrors() == errorsBefore
+    doAssert graph.root.active
+    doAssert graph.pkgs[nc.createUrl("siwin")].activeVersion.commit.h == patchedCommit
+
+proc checkRootBranchDoesNotOverrideSemver() =
+  withDir Workspace:
+    let branch = newSiwinCommit[0..3]
+    withDir "buildGraph/siwin":
+      exec("git branch " & branch & " " & oldSiwinCommit)
+      let warningsBefore = atlasReporter.warnings
+      let tag = expandSpecial(Path("."), vtag = VersionTag(v: Version("#" & branch)))
+      doAssert tag.commit.h == oldSiwinCommit
+      doAssert not tag.isPinned
+      doAssert atlasReporter.warnings > warningsBefore
+    let nimbleFile = "ws_history_feasibility.nimble"
+    let manifest = [
+      "version = \"0.1.0\"",
+      "requires \"siwin#" & branch & "\"",
+      ""
+    ].join("\n")
+    writeFile(nimbleFile, manifest)
+    configureFixture(eager = true)
+    var nc = createUnfilledNimbleContext()
+    let errorsBefore = atlasErrors()
+    let branchGraph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert atlasErrors() == errorsBefore
+    doAssert branchGraph.pkgs[nc.createUrl("siwin")].activeVersion.commit.h == oldSiwinCommit
+
+    writeFile(nimbleFile, manifest & "requires \"semverdraw\"\n")
+    nc = createUnfilledNimbleContext()
+    let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
     doAssert atlasErrors() > errorsBefore
-    doAssert not graph.root.active,
-      "a semver constraint must not be discarded by a direct root commit pin"
+    doAssert not graph.root.active
+
+proc checkAmbiguousAbbreviation() =
+  withDir Workspace:
+    withDir "buildGraph/siwin":
+      # Fixed commit contents give two SHA-1 IDs starting with 94cf.
+      # Only one is a release candidate, so the solver alone cannot detect this.
+      let nimble = "version = \"1.0.0\"\n"
+      var stream = ""
+      for message in ["188", "236"]:
+        stream.add "commit refs/heads/test" & message & "\n" &
+          "committer Test <test@example.com> 1000000000 +0000\n" &
+          "data 3\n" & message & "\nM 100644 inline siwin.nimble\n" &
+          "data " & $nimble.len & "\n" & nimble & "\n\n"
+      let (output, status) = execCmdEx("git fast-import --quiet", input = stream)
+      doAssert status == 0, output
+      exec("git tag v1.1.0 test188")
+    writeFile("ws_history_feasibility.nimble", "requires \"siwin#94cf\"\n")
+    configureFixture(eager = true)
+    var nc = createUnfilledNimbleContext()
+    let errorsBefore = atlasErrors()
+    let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert not graph.root.active
+    doAssert atlasErrors() > errorsBefore
+    let dep = graph.pkgs[nc.createUrl("siwin")]
+    doAssert dep.resolvedRefs["#94cf"].kind == refAmbiguous
+
+proc checkTransitiveRefCollision() =
+  withDir Workspace:
+    let prefix = newSiwinCommit[0..3]
+    withDir "buildGraph/siwin":
+      exec("git tag " & prefix & " " & oldSiwinCommit)
+    withDir "buildGraph/branchdraw":
+      commitRelease("branchdraw", "2.0.0", ["siwin#" & prefix])
+    let manifest = "version = \"0.1.0\"\nrequires \"branchdraw == 2.0.0\"\n"
+    let nimbleFile = "ws_history_feasibility.nimble"
+    writeFile(nimbleFile, manifest)
+    configureFixture(eager = false)
+    var nc = createUnfilledNimbleContext()
+    let errorsBefore = atlasErrors()
+    let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert atlasErrors() == errorsBefore
+    doAssert graph.root.active
+    let dep = graph.pkgs[nc.createUrl("siwin")]
+    doAssert dep.activeVersion.commit.h == oldSiwinCommit
+    doAssert dep.resolvedRefs["#" & prefix].kind == refTag
+
+    writeFile(nimbleFile, manifest & "requires \"siwin#" & newSiwinCommit & "\"\n")
+    nc = createUnfilledNimbleContext()
+    let conflict = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert not conflict.root.active
+    doAssert atlasErrors() > errorsBefore
+
+proc checkBrokenTransitiveBranch() =
+  withDir Workspace:
+    withDir "buildGraph/siwin":
+      exec("git switch -c dead")
+      writePackage("siwin", "3.0.0", ["poison >= "])
+      exec("git commit -am broken")
+      exec("git switch master")
+    withDir "buildGraph/branchdraw":
+      commitRelease("branchdraw", "2.0.0", ["siwin#dead"])
+    writeFile("ws_history_feasibility.nimble", [
+      "version = \"0.1.0\"",
+      "requires \"siwin#" & oldSiwinCommit & "\"",
+      "requires \"branchdraw == 2.0.0\"",
+      ""
+    ].join("\n"))
+    configureFixture(eager = true)
+    var nc = createUnfilledNimbleContext()
+    let errorsBefore = atlasErrors()
+    let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+    doAssert not graph.root.active
+    doAssert atlasErrors() > errorsBefore
+    let dep = graph.pkgs[nc.createUrl("siwin")]
+    doAssert dep.resolvedRefs["#dead"].kind == refBranch
+    doAssert "siwin #dead" in graph.findDependencyConflict().join("\n")
 
 proc checkTransitiveBranchRemainsStrict() =
   withDir Workspace:
@@ -622,12 +736,12 @@ suite "dependency history feasibility":
 
     checkRootPinOverridesTransitiveHead()
 
-  test "different transitive commit remains a conflict":
+  test "root commit pin overrides a transitive feature commit pin":
     createFixture()
     defer:
       removeDir(Workspace)
 
-    checkTransitiveCommitRemainsStrict()
+    checkRootPinOverridesTransitiveCommit()
 
   test "disabled root feature pin does not override transitive head":
     createFixture()
@@ -650,12 +764,17 @@ suite "dependency history feasibility":
 
     checkDirectRootHeadRemainsStrict()
 
-  test "transitive semver requirement remains binding":
+  test "abbreviated root commit pin overrides transitive semver":
     createFixture()
     defer:
       removeDir(Workspace)
 
-    checkTransitiveSemverRemainsBinding()
+    checkRootPinOverridesTransitiveSemver()
+
+  test "hexadecimal root branch name cannot override transitive semver":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkRootBranchDoesNotOverrideSemver()
 
   test "transitive named branch remains strict":
     createFixture()
@@ -663,3 +782,46 @@ suite "dependency history feasibility":
       removeDir(Workspace)
 
     checkTransitiveBranchRemainsStrict()
+
+  test "a transitive tag wins over a competing commit prefix":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkTransitiveRefCollision()
+
+  test "an ambiguous abbreviation cannot select the only loaded match":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkAmbiguousAbbreviation()
+
+  test "a broken hexadecimal branch remains binding":
+    createFixture()
+    defer: removeDir(Workspace)
+    checkBrokenTransitiveBranch()
+
+  test "late branch requirements remain binding in either root order":
+    createFixture()
+    defer: removeDir(Workspace)
+    withDir Workspace:
+      withDir "buildGraph/siwin":
+        exec("git branch dead " & oldSiwinCommit)
+      var consumer: string
+      withDir "buildGraph/semverdraw":
+        # Only the untagged commit introduces the branch requirement.
+        writePackage("semverdraw", "1.1.0", ["siwin#dead"])
+        exec("git commit -am untagged")
+        consumer = gitHead()
+        commitRelease("semverdraw", "2.0.0")
+
+      let sharedPin = "siwin#" & newSiwinCommit
+      let consumerPin = "semverdraw#" & consumer
+      for order in [[sharedPin, consumerPin], [consumerPin, sharedPin]]:
+        writePackage("ws_history_feasibility", "0.1.0", order)
+        configureFixture(eager = true)
+        var nc = createUnfilledNimbleContext()
+        let errorsBefore = atlasErrors()
+        let graph = loadWorkspace(project(), nc, AllReleases, DoClone, doSolve = true)
+        doAssert not graph.root.active
+        doAssert atlasErrors() > errorsBefore
+        let dep = graph.pkgs[nc.createUrl("siwin")]
+        doAssert dep.resolvedRefs["#dead"].kind == refBranch
+        doAssert dep.resolvedRefs["#dead"].target == oldSiwinCommit
