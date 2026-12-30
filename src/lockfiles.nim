@@ -234,6 +234,18 @@ proc replay*(lockFile: Path) =
            else:
               readLockFile(lockFile)
 
+  # Git treats -C "" as the current directory. Check every entry before
+  # restoring project files or changing any repository.
+  for name, entry in lf.items:
+    let dir = fromPrefixedPath(entry.dir)
+    if dir.string.len == 0:
+      error lockFile, "empty dependency directory for", name
+      return
+    if dir.absolutePath == project.absolutePath or
+        (dirExists(dir) and sameFile($dir, $project)):
+      error lockFile, "dependency directory points to the project root for", name
+      return
+
   var genCfg = CfgHere in context().flags
   var nc = createNimbleContext()
 

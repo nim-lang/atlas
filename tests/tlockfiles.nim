@@ -163,6 +163,51 @@ suite "Lockfile listChanged":
       check atlasReporter.warnings == 0
 
 suite "Lockfile integration":
+  test "replay rejects empty and project directories before making changes":
+    let oldContext = context()
+    let fixture = createLockFixture("invalid_dir")
+    defer:
+      resetAtlasReporter()
+      setContext(oldContext)
+      removeLockFixture(fixture)
+
+    withCwd $fixture.projectDir:
+      setContext AtlasContext(projectDir: fixture.projectDir, depsDir: Path"deps")
+      git(".", "init -q")
+      git(".", "config user.email atlas-tests@example.com")
+      git(".", "config user.name Atlas-Tests")
+      git(".", "remote add origin https://example.com/project")
+      git(".", "commit -q --allow-empty -m initial")
+      let first = currentGitCommit(Path".")
+      git(".", "commit -q --allow-empty -m second")
+      let head = currentGitCommit(Path".")
+      let branch = readFile(".git" / "HEAD")
+      writeFile("nim.cfg", "original\n")
+      createDir("deps" / ".cache")
+      writeFile("deps" / ".cache" / "packages.json", "[]\n")
+
+      var lock = LockFile(nimcfg: @["replacement"])
+      lock.items["lockeddep"] = LockFileEntry(dir: Path"$deps/lockeddep",
+        url: fixture.dependencyUrl, commit: fixture.dependencyCommit)
+      var invalidDirs = @[Path"", Path".", fixture.projectDir, Path"$deps/.."]
+      when defined(posix):
+        createSymlink($fixture.projectDir, "alias")
+        invalidDirs.add Path"alias"
+      for dir in invalidDirs:
+        checkpoint "dependency directory: " & $dir
+        lock.items["invalid"] = LockFileEntry(dir: dir,
+          url: fixture.dependencyUrl, commit: first.h)
+        write(lock, "atlas.lock")
+        resetAtlasReporter()
+        replay(Path"atlas.lock")
+
+        check atlasErrors() > 0
+        check getCanonicalUrl(Path".") == "https://example.com/project"
+        check currentGitCommit(Path".") == head
+        check readFile(".git" / "HEAD") == branch
+        check readFile("nim.cfg") == "original\n"
+        check not dirExists("deps" / "lockeddep")
+
   test "pin creates an Atlas lock file from installed dependencies":
     let oldContext = context()
     let fixture = createLockFixture("pin")
