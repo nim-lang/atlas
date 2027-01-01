@@ -232,7 +232,11 @@ proc sameDir(a, b: Path): bool =
     return false
   if normalizedDirKey(a) == normalizedDirKey(b):
     return true
-  dirExists(a) and dirExists(b) and sameFile($a, $b)
+  if dirExists(a) and dirExists(b):
+    try:
+      return sameFile($a, $b)
+    except OSError:
+      return false
 
 proc validateReplayDirs(lockFile: Path; lf: LockFile; project: Path): bool =
   let deps = depsDir()
