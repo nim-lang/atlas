@@ -224,6 +224,8 @@ proc isMainProject*(dir: Path): bool =
 proc `==`*(a, b: CfgPath): bool {.borrow.}
 
 proc isGitDir*(path: string): bool =
+  if path.len == 0:
+    return false
   let gitPath = path / ".git"
   dirExists(gitPath) or fileExists(gitPath)
 

@@ -1,6 +1,6 @@
 ## Tests for Atlas lock-file creation, replay, and change detection.
 
-import std/[json, os, osproc, paths, strutils, tables, unittest]
+import std/[json, os, osproc, paths, strutils, tables, unittest, uri]
 
 import atlas
 import basic/[context, gitops, lockfiletypes, pkgurls, reporters, versions]
@@ -189,7 +189,18 @@ suite "Lockfile integration":
       var lock = LockFile(nimcfg: @["replacement"])
       lock.items["lockeddep"] = LockFileEntry(dir: Path"$deps/lockeddep",
         url: fixture.dependencyUrl, commit: fixture.dependencyCommit)
-      var invalidDirs = @[Path"", Path".", fixture.projectDir, Path"$deps/.."]
+      var invalidDirs = @[
+        Path"",
+        Path".",
+        Path"./",
+        fixture.projectDir,
+        Path($fixture.projectDir & $DirSep),
+        Path($fixture.projectDir & $DirSep & "missing" & $DirSep & ".."),
+        Path"$deps/..",
+        Path"$project/..",
+        Path"$deps",
+        Path"$project"
+      ]
       when defined(posix):
         createSymlink($fixture.projectDir, "alias")
         invalidDirs.add Path"alias"
@@ -207,6 +218,67 @@ suite "Lockfile integration":
         check readFile(".git" / "HEAD") == branch
         check readFile("nim.cfg") == "original\n"
         check not dirExists("deps" / "lockeddep")
+        check not dirExists("lockeddep")
+
+  test "replay rejects current-directory entry when cwd differs from project":
+    let oldContext = context()
+    let fixture = createLockFixture("invalid_cwd")
+    let callerRepo = fixture.baseDir / Path"caller"
+    defer:
+      resetAtlasReporter()
+      setContext(oldContext)
+      removeLockFixture(fixture)
+
+    createDir($callerRepo)
+    git($callerRepo, "init -q")
+    git($callerRepo, "config user.email atlas-tests@example.com")
+    git($callerRepo, "config user.name Atlas-Tests")
+    git($callerRepo, "remote add origin https://example.com/caller")
+    git($callerRepo, "commit -q --allow-empty -m initial")
+    let first = currentGitCommit(callerRepo)
+    git($callerRepo, "commit -q --allow-empty -m second")
+    let head = currentGitCommit(callerRepo)
+    let branch = readFile($(callerRepo / Path".git" / Path"HEAD"))
+
+    var lock = LockFile()
+    lock.items["invalid"] = LockFileEntry(dir: Path".",
+      url: fixture.dependencyUrl, commit: first.h)
+    let lockPath = fixture.projectDir / Path"atlas.lock"
+    write(lock, $lockPath)
+
+    withCwd $callerRepo:
+      setContext AtlasContext(projectDir: fixture.projectDir, depsDir: Path"deps")
+      resetAtlasReporter()
+      replay(lockPath)
+
+      check atlasErrors() > 0
+      check getCanonicalUrl(Path".") == "https://example.com/caller"
+      check currentGitCommit(Path".") == head
+      check readFile(".git" / "HEAD") == branch
+
+  test "empty path does not target current directory in gitops":
+    let oldContext = context()
+    let fixture = createLockFixture("empty_gitops")
+    defer:
+      resetAtlasReporter()
+      setContext(oldContext)
+      removeLockFixture(fixture)
+
+    withCwd $fixture.projectDir:
+      setContext AtlasContext(projectDir: fixture.projectDir, depsDir: Path"deps")
+      git(".", "init -q")
+      git(".", "config user.email atlas-tests@example.com")
+      git(".", "config user.name Atlas-Tests")
+      git(".", "remote add origin https://example.com/project")
+      git(".", "commit -q --allow-empty -m initial")
+
+      check not isGitDir(Path"")
+      check getCanonicalUrl(Path"") == ""
+      check not ensureCanonicalOrigin(Path"", parseUri(fixture.dependencyUrl))
+      let (status, _) = gitops.clone(parseUri(fixture.dependencyUrl), Path"")
+      check status != Ok
+      check getCanonicalUrl(Path".") == "https://example.com/project"
+      check not dirExists("lockeddep")
 
   test "pin creates an Atlas lock file from installed dependencies":
     let oldContext = context()
