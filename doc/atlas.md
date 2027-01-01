@@ -704,6 +704,11 @@ The `rep` command replays or repeats the projects to use the pinned commit hashe
 projects have any "build" instructions these are performed too unless the `--noexec` switch
 is used.
 
+Before restoring files or updating repositories, Atlas checks the dependency
+directories in the lockfile. If a directory is empty or points to the project
+root, current directory, or deps directory, replay stops and reports the
+affected dependency.
+
 `replay` and `reproduce` are aliases for `rep`.
 
 

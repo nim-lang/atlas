@@ -222,6 +222,40 @@ proc listChanged*(lockFile: Path) =
     compareVersion "gcc", lf.gccVersion, detectGccVersion()
     compareVersion "clang", lf.clangVersion, detectClangVersion()
 
+proc normalizedDirKey(path: Path): string =
+  result = normalizedPath($path.absolutePath)
+  when defined(windows):
+    result = result.toLowerAscii()
+
+proc sameDir(a, b: Path): bool =
+  if a.string.len == 0 or b.string.len == 0:
+    return false
+  if normalizedDirKey(a) == normalizedDirKey(b):
+    return true
+  if dirExists(a) and dirExists(b):
+    try:
+      return sameFile($a, $b)
+    except OSError:
+      return false
+
+proc validateReplayDirs(lockFile: Path; lf: LockFile; project: Path): bool =
+  let deps = depsDir()
+  for name, entry in lf.items:
+    let dir = fromPrefixedPath(entry.dir)
+    if dir.string.len == 0:
+      error lockFile, "empty dependency directory for", name
+      return false
+    if sameDir(dir, project):
+      error lockFile, "dependency directory points to the project root for", name
+      return false
+    if normalizedPath(dir.string) == ".":
+      error lockFile, "dependency directory points to the current directory for", name
+      return false
+    if deps.string.len > 0 and sameDir(dir, deps):
+      error lockFile, "dependency directory points to the deps directory for", name
+      return false
+  true
+
 proc replay*(lockFile: Path) =
   ## replays the given lockfile by cloning and updating all the deps
   ##
@@ -233,6 +267,11 @@ proc replay*(lockFile: Path) =
               convertNimbleLock(lockFile)
            else:
               readLockFile(lockFile)
+
+  # Check every dependency path before fetching metadata, restoring project
+  # files, or changing any repository.
+  if not validateReplayDirs(lockFile, lf, project):
+    return
 
   var genCfg = CfgHere in context().flags
   var nc = createNimbleContext()

@@ -157,6 +157,8 @@ proc exec*(gitCmd: Command;
     message errorReportLevel, "gitops", "Running Git failed:", $(int(result[1])), "command:", "`$1 $2`" % [cmd, join(args, " ")]
 
 proc gitMetadataDir(path: Path): Path =
+  if path.string.len == 0:
+    return Path""
   let dotGit = path / Path".git"
   if dirExists($dotGit):
     return dotGit
@@ -582,6 +584,8 @@ proc cloneArgs*(url: Uri; dest: Path; shallow = false; mirrorTags = false;
 proc clone*(url: Uri, dest: Path; retries = 5; shallow = false;
             mirrorTags = false): (CloneStatus, string) =
   ## Submodules are initialized later, when the chosen commit is checked out.
+  if dest.string.len == 0:
+    return (OtherError, "empty clone destination")
   let args = cloneArgs(url, dest, shallow, mirrorTags)
   let (_, status) = exec(GitExe, dest, args, Debug, requireRepo = false, streamOutput = true)
   if status == RES_OK:
